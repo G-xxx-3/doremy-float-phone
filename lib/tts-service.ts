@@ -15,8 +15,11 @@ export function resolveVoiceConfig(characterId: string, appId?: ContentAppId): V
     if (!slot.voiceConfigId) return null;
 
     const configs = loadVoiceConfigs();
-    return configs.find(c => c.id === slot.voiceConfigId) || null;
+    const config = configs.find(c => c.id === slot.voiceConfigId) || null;
+    if (config && config.enableTTS === false) return null;
+    return config;
 }
+
 
 /**
  * Synthesize speech from text using the given voice config.
