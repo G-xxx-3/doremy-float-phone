@@ -138,11 +138,13 @@ const regenerateSource = app.slice(regenerateStart, pushMessageStart);
 assert.match(regenerateSource, /beginTurn\(\{ kind: "life_scene"/, "regeneration must use the shared turn coordinator");
 assert.match(regenerateSource, /busyRef\.current = true/, "regeneration must lock the scene composer");
 assert.match(regenerateSource, /lifeTurn\.end\(\)/, "regeneration must release its turn lease");
-assert.match(app, /buildLifeScenePromptContext\(stateRef\.current, turnScene, target\.id, pendingTurn\?\.messageId\)/, "queued turns must not see later player messages");
+assert.match(app, /buildLifeScenePromptContext\(stateRef\.current, turnScene, target\.id, pendingTurn\?\.messageId, isFollowUpResponder\)/, "all responders remain bounded to the original player turn while follow-up responders can see earlier same-turn character replies");
 assert.match(scenePrompt, /repliesByTurn/, "scene prompt history must restore each reply directly after its player turn");
-assert.match(scenePrompt, /for \(const reply of prefix\)/, "queued scene context must exclude replies generated after the queued player turn");
+assert.match(scenePrompt, /includeCurrentTurnReplies && throughMessageId/, "follow-up responders may include only replies linked to the current player turn");
+assert.match(scenePrompt, /message\.replyToMessageId === throughMessageId/, "follow-up context must never reveal later queued player turns");
+assert.match(scenePrompt, /for \(const reply of prefix\)/, "scene prompt history must restore same-turn replies after their player turn");
 assert.match(shortTermAssembler, /options\?\.includeDirectChatEntries === false/, "life prompts must honor explicit exclusion of direct chat history");
-assert.match(shortTermAssembler, /const offlineDirectChatEntries = skipDirectChatEntries\s*\?\s*\[\]/, "direct-chat exclusion must cover offline direct-message timeline entries too");
+assert.match(shortTermAssembler, /const offlineDirectChatEntries = timeline\.filter\(e => isChatOfflineEntry\(e\) && !e\.groupSessionId\)/, "offline direct-chat memories must remain available even when active online history is de-duplicated");
 assert.match(shortTermAssembler, /participant\.activity !== "离开"/, "scene-level timeline memories must be limited to characters still present in that scene");
 assert.match(app, /savePendingLifeSceneTurns\(pendingSceneTurnsRef\.current\)/, "new queued scene turns must be persisted");
 assert.match(sceneTurnQueue, /life-scene-turn-queue-v1/, "scene turn queue must use a durable versioned storage key");
@@ -438,8 +440,8 @@ assert.match(app, /pendingSceneTurnsRef\.current = pendingSceneTurnsRef\.current
   "queued player turns must be drained after the current root response");
 assert.match(app, /已保存，暂无可回应角色/,
   "player input must remain persisted even when no responder exists");
-assert.match(app, /const sceneContext = buildLifeScenePromptContext\(stateRef\.current, turnScene, target\.id, pendingTurn\?\.messageId\)/,
-  "queued replies must use their original scene context");
+assert.match(app, /const sceneContext = buildLifeScenePromptContext\(stateRef\.current, turnScene, target\.id, pendingTurn\?\.messageId, isFollowUpResponder\)/,
+  "queued replies must stay bounded to their original player turn while seeing prior same-turn role replies");
 const composerSource = app.slice(app.indexOf('<form onSubmit={sendSceneTurn}'), app.indexOf('</form>', app.indexOf('<form onSubmit={sendSceneTurn}')));
 assert.doesNotMatch(composerSource, /<textarea[^>]*disabled=\{busy\}/,
   "scene composer must remain available while a reply is generating");

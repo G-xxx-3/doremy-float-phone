@@ -1263,8 +1263,9 @@ export function prepareShortTermContext(
         raw.push({ tag: "recent_anonymous_qa", order: FEATURE_ORDER.anonymous_qa, entries: anonymousQaEntries });
     }
 
-    // Direct chat from timeline — skipped only when the current history already comes from chat/group_chat.
-    // Also skip rows already present in `history` (offline/life callers pass online chat as history).
+    // Online direct-chat rows can be skipped when the current history already wraps
+    // the active chat. Offline chat projections are a separate cross-mode memory
+    // source and must remain available to online prompts; they are added below.
     if (!skipDirectChatEntries) {
         const chatEntries = timeline.filter(e =>
             e.sourceApp === "chat"
@@ -1281,9 +1282,9 @@ export function prepareShortTermContext(
         raw.push({ tag: "recent_group_chat", order: FEATURE_ORDER.group_chat, entries: offlineGroupChatEntries });
     }
 
-    const offlineDirectChatEntries = skipDirectChatEntries
-        ? []
-        : timeline.filter(e => isChatOfflineEntry(e) && !e.groupSessionId);
+    // Do not couple offline memories to the online-history de-duplication switch.
+    // Otherwise normal online chats silently lose every offline direct-chat event.
+    const offlineDirectChatEntries = timeline.filter(e => isChatOfflineEntry(e) && !e.groupSessionId);
     if (offlineDirectChatEntries.length > 0) {
         raw.push({ tag: "recent_chat", order: FEATURE_ORDER.chat, entries: offlineDirectChatEntries });
     }

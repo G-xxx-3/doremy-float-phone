@@ -35,7 +35,7 @@ import { appendLifeTimelineEntry, loadVirtualLifeState, saveVirtualLifeState } f
 import { buildLifeScenePromptContext } from "@/lib/life/life-scene-prompt";
 import { withLifeSceneVisibility } from "@/lib/life/life-scene-visibility";
 import { describeLifeOutputIssues, parseLifeOutput, validateLifeOutput, type LifeOutputIssue } from "@/lib/life/life-output";
-import { buildLifeSceneResponderQueue, evaluateEncounterAwareness, findLifeSceneForLocation, mergeLifeSceneParticipants } from "@/lib/life/life-engine";
+import { buildLifeSceneResponderQueue, evaluateEncounterAwareness, findLifeSceneForLocation, isCollectiveLifeSceneInteraction, mergeLifeSceneParticipants } from "@/lib/life/life-engine";
 import { evaluateLifeAutonomyWindow, chooseLifeAutonomyCharacter, notifyLifeSceneMessage, LIFE_AUTONOMY_TICK_MS } from "@/lib/life/life-autonomy";
 import { armLifeSceneProactiveBailout, cancelLifeSceneProactiveBailouts } from "@/lib/push-bailout-client";
 import { setLifeSceneForegroundLease } from "@/lib/life/life-scheduler-coordinator";
@@ -2579,6 +2579,29 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
       setPendingSceneQueueVersion(value => value + 1);
     };
     const turnMessageStartIndex = stateRef.current.sceneMessages.length;
+    const persistSharedInteractionMemory = () => {
+      if (responseQueue?.length || !settings.saveConfirmedEventsToMemory || (!userText.trim() && !userAction.trim())) return;
+      const latest = stateRef.current;
+      const responses = latest.sceneMessages
+        .slice(turnMessageStartIndex)
+        .filter(message => message.sceneId === turnScene.id && message.speakerType === "character")
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      const responders = [...new Set(responses.map(message => resolveLifeCharacterId(message.speakerId)).filter(Boolean))];
+      if (!responders.length) return;
+      const responseDetails = responders.map(characterId => {
+        const actor = characters.find(character => character.id === characterId);
+        const messages = responses.filter(message => resolveLifeCharacterId(message.speakerId) === characterId);
+        const actions = messages.map(message => message.action?.trim()).filter(Boolean);
+        const dialogue = messages.map(message => message.dialogue?.trim()).filter(Boolean);
+        return { characterId, name: actor?.name || messages[0]?.speakerName || "角色", actions, dialogue };
+      });
+      const eventId = id("event"), eventNow = new Date().toISOString();
+      const participantIds = [PLAYER_ID, ...responders];
+      const responseText = responseDetails.map(item => `${item.name}${item.actions.length ? "行动：“" + item.actions.join("；").slice(0, 240) + "”" : ""}${item.dialogue.length ? "说：“" + item.dialogue.join("” / “").slice(0, 300) + "”" : ""}`).join("；");
+      const event = { id: eventId, kind: "activity" as const, status: "completed" as const, locationId: turnScene.locationId, locationName: turnScene.locationName, participantIds, title: userAction.trim() && !userText.trim() ? "生活场景行动" : "生活场景互动", details: `${playerName}行动：${userAction || "无"}\n{{user}}对白：${userText || "无"}\n${responseText}`, createdAt: eventNow, updatedAt: eventNow, completedAt: eventNow };
+      const fact = `在${turnScene.locationName}，{{user}}${userAction.trim() ? "行动：“" + userAction.trim().slice(0, 120) + "”" : ""}${userText.trim() ? "说：“" + userText.trim().slice(0, 120) + "”" : ""}；${responseText}。`;
+      commit({ ...latest, events: [event, ...latest.events], memories: [{ id: id("memory"), eventId, occurredAt: eventNow, participants: participantIds, fact }, ...latest.memories].slice(0, 500) });
+    };
     // Persist player input before attempting to resolve a responder. A missing role,
     // disabled random response, or occupied generation slot must never eat the user's turn.
     if ((userText || userAction) && !queuedTurn) {
@@ -2610,17 +2633,45 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
       const name = characters.find(character => character.id === characterId)?.name?.trim();
       return Boolean(name && name.length > 0 && userTurn.toLocaleLowerCase().includes(name.toLocaleLowerCase()));
     });
-    const awarenessResponder = mentionedCharacters.find((characterId, index) => {
+    // 直接点名的角色不再通过随机概率决定是否听见；是否正在睡觉仍由后续生活状态逻辑判断。
+    const awarenessResponder = mentionedCharacters[0];
+    const sceneInteractionText = [
+      userTurn, userAction, turnScene.currentDescription || "",
+      ...stateRef.current.sceneMessages.filter(message => message.sceneId === turnScene.id).slice(-4)
+        .map(message => `${message.action || ""} ${message.dialogue || ""}`),
+    ].join("\n");
+    const interactionKind = isCollectiveLifeSceneInteraction(sceneInteractionText) ? "collective" : "ordinary";
+    const recentSceneMessages = stateRef.current.sceneMessages
+      .filter(message => message.sceneId === turnScene.id && message.role !== "system")
+      .slice(-12);
+    const presentSet = new Set(presentCharacters);
+    const memoryCutoff = Date.now() - 365 * 24 * 60 * 60 * 1000;
+    const recentSharedMemories = stateRef.current.memories.filter(memory => {
+      const occurredAt = Date.parse(memory.occurredAt);
+      return (!Number.isFinite(occurredAt) || occurredAt >= memoryCutoff)
+        && memory.participants.some(participantId => presentSet.has(participantId));
+    }).slice(0, 120);
+    const candidateSignals = presentCharacters.map(characterId => {
       const character = characters.find(item => item.id === characterId);
-      if (!character) return false;
-      const presence = stateRef.current.actorStates.find(actor => actor.ownerType === "character" && actor.ownerId === characterId);
-      const schedule = getCurrentActorSchedule(stateRef.current, "character", characterId, resolveActorLifeNow(getActorClock(stateRef.current, "character", characterId)));
-      if (/睡眠|睡觉|入睡|午休/.test((presence?.activity || "") + " " + (schedule?.title || ""))) return false;
-      const chance = /警觉|敏感|好奇|关注|保护欲/.test(character.personality || "") ? 85 : 65;
-      const roll = (stableSeed + index * 37 + characterId.split("").reduce((sum, char) => sum + char.charCodeAt(0), 0)) % 100;
-      return roll < chance;
+      const participant = turnScene.participants.find(item => item.ownerType === "character" && resolveLifeCharacterId(item.ownerId) === characterId);
+      const sharedMemoryCount = recentSharedMemories.filter(memory =>
+        memory.participants.includes(characterId)
+        && memory.participants.some(otherId => otherId === PLAYER_ID || (otherId !== characterId && presentSet.has(otherId)))
+      ).length;
+      const recentSpeakCount = recentSceneMessages.filter(message =>
+        message.speakerType === "character" && resolveLifeCharacterId(message.speakerId) === characterId
+      ).length;
+      return {
+        characterId,
+        activity: participant?.activity || "",
+        awareness: participant?.awarenessByActorId?.[PLAYER_ID],
+        personality: character?.personality || "",
+        mentioned: mentionedCharacters.includes(characterId),
+        recentSpeakCount,
+        sharedMemoryCount,
+      };
     });
-    if (settings.randomSceneResponses === false && !responseQueue?.length && !notificationReplyId && !selectedSpeakerIsPresent && !awarenessResponder) {
+    if (settings.randomSceneResponses === false && !responseQueue?.length && !notificationReplyId && !selectedSpeakerIsPresent && !mentionedCharacters.length) {
       setNotice("已保存。选择角色后可请求回应。");
       discardPendingTurn();
       return "completed";
@@ -2635,6 +2686,11 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
             randomSeed: stableSeed,
             selectedCharacterId: selectedSpeakerId ? resolveLifeCharacterId(selectedSpeakerId) : undefined,
             awarenessCharacterId: awarenessResponder || undefined,
+            mentionedCharacterIds: mentionedCharacters,
+            candidateSignals,
+            interactionKind,
+            interactionText: sceneInteractionText,
+            maxCollectiveResponders: 6,
           });
     const rawTargetId = plannedResponders[0] || selectedSpeakerId || presentCharacters[0] || "";
     const targetId = resolveLifeCharacterId(rawTargetId);
@@ -2674,6 +2730,7 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
       if (remaining.length) {
         const nextResult = await sendSceneTurn(undefined, true, undefined, remaining, pendingTurn ?? undefined);
         if (!responseQueue?.length) {
+          persistSharedInteractionMemory();
           busyRef.current = false;
           setBusy(false);
           discardPendingTurn();
@@ -2712,10 +2769,21 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
     setBusy(true);
     if (forceReaction) setNotice(target.name + "正在回应最近的互动……");
     try {
-      const sceneContext = buildLifeScenePromptContext(stateRef.current, turnScene, target.id, pendingTurn?.messageId);
+      // 首位回应者只读取玩家当前输入之前的现场；后续回应者必须看到前面角色刚刚说过的话，才能自然接话。
+      const isFollowUpResponder = Boolean(responseQueue?.length);
+      const sceneContext = buildLifeScenePromptContext(stateRef.current, turnScene, target.id, pendingTurn?.messageId, isFollowUpResponder);
       // 生活现场与普通私聊共用同一套短期记忆组装器，避免跨 APP 记忆断层。
+      const collectiveSceneTurn = interactionKind === "collective";
       const settingsInstructions = [
-        settings.keepDialogueConcise ? "保持简短：一句对白，必要时附一个动作。" : "允许适度展开，但仍保持实时互动感。",
+        collectiveSceneTurn
+          ? "【线下生活现场·集体互动】这是多人共同活动。通常让 3—5 名最相关的在场角色参与，明确要求全员时最多可有 6 名角色参与；不要求每人都发言。角色之间可以互相接话、照顾、调侃、反驳或讨论，不要把每个人都写成单独向玩家汇报。"
+          : "【线下生活现场·自然互动】优先由最相关的角色回应，必要时允许另一名在场角色自然插话；其他人可以继续自己的活动，不要为了凑人数强行发言。",
+        isFollowUpResponder
+          ? "【同一轮的后续角色】先读前面在场角色刚刚说过的话，再判断自己是否有自然的回应。可以直接回应角色本人、补充信息、不同意、开玩笑或追问；不要复述前一人的内容，也不要每个人都重复回答玩家同一句话。没有必要插话时可以保持安静。"
+          : "【现场对话节奏】优先形成自然的多人交流，不要机械按名单轮流发言；角色可以打断、接话，也可以只做出简短动作而暂时不说话。",
+        "动作与场景必须连续：沿用当前人物所在位置、姿势、手中物品和已经发生的动作；动作发生变化时给出自然衔接，不要每轮重置站位、凭空新增道具或让角色瞬移。",
+        "线下生活现场允许自然的动作、神态和环境细节，但必须服务于当前互动；保持人物位置、动作、道具和事件连续，不要写成脱离现场的长篇小说。",
+        settings.keepDialogueConcise ? "保持实时互动：对白自然简洁，必要时附带少量可观察动作。" : "允许适度展开，但仍保持实时互动感。",
         forceReaction
           ? "本轮由玩家手动强制触发反馈。必须结合最近已经发生的动作或对白，输出可见且符合角色性格的反应；不能空白，也不要只泛泛问候。"
           : settings.allowCharactersToStaySilent
@@ -2742,8 +2810,16 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
         return "failed";
       }
       if (!parsed.action?.trim() && !parsed.dialogue.trim()) {
-        setNotice(target.name + "这一轮没有开口，也没有做动作。");
-        return "failed";
+        // 某位角色选择沉默不应中断整场多人互动；继续交给队列中其他更合适的人。
+        const remainingResponders = responseQueue?.length ? responseQueue.slice(1) : plannedResponders.slice(1);
+        if (remainingResponders.length) {
+          setNotice(target.name + "这次选择先听着，其他在场角色继续交流。");
+          const nextResult = await sendSceneTurn(undefined, true, undefined, remainingResponders, pendingTurn ?? undefined);
+          if (!responseQueue?.length) persistSharedInteractionMemory();
+          return nextResult === "failed" ? "failed" : "completed";
+        }
+        setNotice(target.name + "这一轮选择了安静地待在现场。");
+        return "completed";
       }
       if (forceReaction && !parsed.dialogue.trim() && !parsed.action?.trim()) {
         throw new Error("模型返回了空回应，请检查当前角色绑定的模型或输出格式设置后重试。");
@@ -2830,32 +2906,8 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
         const nextResult = await sendSceneTurn(undefined, true, undefined, remainingResponders, pendingTurn ?? undefined);
         if (nextResult === "failed") recordLifeDiagnostic({ source: "生活现场", event: "追加角色回应未全部完成", status: "warning", detail: "至少一名后续角色未能完成回应，已完成的回应会保留。", meta: { sceneId: turnScene.id, completedCharacterId: target.id, remainingResponders } });
       }
-      // Persist one shared event for the whole player turn, after all queued responders
-      // have finished. This keeps the random, specified and awareness responders in
-      // one co-experience with every actual participant instead of saving only the first.
-      if (!responseQueue?.length && settings.saveConfirmedEventsToMemory && (userText.trim() || userAction.trim())) {
-        const latest = stateRef.current;
-        const responses = latest.sceneMessages
-          .slice(turnMessageStartIndex)
-          .filter(message => message.sceneId === turnScene.id && message.speakerType === "character")
-          .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-        const responders = [...new Set(responses.map(message => resolveLifeCharacterId(message.speakerId)).filter(Boolean))];
-        if (responders.length) {
-          const responseDetails = responders.map(characterId => {
-            const actor = characters.find(character => character.id === characterId);
-            const messages = responses.filter(message => resolveLifeCharacterId(message.speakerId) === characterId);
-            const actions = messages.map(message => message.action?.trim()).filter(Boolean);
-            const dialogue = messages.map(message => message.dialogue?.trim()).filter(Boolean);
-            return { characterId, name: actor?.name || messages[0]?.speakerName || "角色", actions, dialogue };
-          });
-          const eventId = id("event"), eventNow = new Date().toISOString();
-          const participantIds = ["player", ...responders];
-          const responseText = responseDetails.map(item => `${item.name}${item.actions.length ? "行动：“" + item.actions.join("；").slice(0, 240) + "”" : ""}${item.dialogue.length ? "说：“" + item.dialogue.join("” / “").slice(0, 300) + "”" : ""}`).join("；");
-          const event = { id: eventId, kind: "activity" as const, status: "completed" as const, locationId: turnScene.locationId, locationName: turnScene.locationName, participantIds, title: userAction.trim() && !userText.trim() ? "生活场景行动" : "生活场景互动", details: `${playerName}行动：${userAction || "无"}\n{{user}}对白：${userText || "无"}\n${responseText}`, createdAt: eventNow, updatedAt: eventNow, completedAt: eventNow };
-          const fact = `在${turnScene.locationName}，{{user}}${userAction.trim() ? "行动：“" + userAction.trim().slice(0, 120) + "”" : ""}${userText.trim() ? "说：“" + userText.trim().slice(0, 120) + "”" : ""}；${responseText}。`;
-          commit({ ...latest, events: [event, ...latest.events], memories: [{ id: id("memory"), eventId, occurredAt: eventNow, participants: participantIds, fact }, ...latest.memories].slice(0, 500) });
-        }
-      }
+      // Write one shared event only after every queued responder has completed.
+      persistSharedInteractionMemory();
       return "completed";
     } catch (error) {
       if (forceReaction) recordLifeDiagnostic({ source: "通知回复", event: "现场回应生成失败", status: "error", detail: error instanceof Error ? error.message : String(error), meta: { sceneId: turnScene.id, characterId: target.id } });

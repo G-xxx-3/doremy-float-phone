@@ -2078,6 +2078,18 @@ export async function buildChatPromptMessages(
         });
     }
 
+    const isVoiceOrVideoCall = effectiveAppTags.includes("voice") || effectiveAppTags.includes("video");
+    if (isVoiceOrVideoCall) {
+        llmMessages.push({
+            role: "system",
+            content: [
+                "【语音/视频通话的记忆连续性】这次通话沿用当前聊天角色与会话记忆，不是一个全新的、与线上聊天隔离的角色实例。回答前自然参考本轮已注入的核心记忆、长期记忆、短期时间线和当前会话历史；其中与当前话题相关的线上私聊、群聊和线下生活现场经历都可以被提起。",
+                "只有当记忆明确表明你本人参与、看见、听见，或有合理渠道得知时，才把某段群聊或线下经历当作自己的经历；注意区分其他角色的个人经历，不要把别人的记忆说成自己亲历。相关时自然提起，不要为了展示记忆而罗列记录。",
+                "通话中的语音识别文字和双方实际保存的文字回复属于会话历史，可以在后续相关对话中回忆。不要声称永久保存了用户原始录音、完整音频或每一帧视频；视频通话的实时画面属于本轮视觉输入，除非它被明确保存为媒体或记忆条目，否则不能当作以后仍可查看的长期记忆。",
+            ].join("\n"),
+        });
+    }
+
     const avatarChangeIntent = !session.isGroup
         ? findUserAvatarChangeIntent(historyForPrompt, session.id, character.id)
         : null;

@@ -115,10 +115,51 @@ export function mergeLifeSceneParticipants(
   return [...merged.values()];
 }
 
+/** Detect shared activities that should invite a wider group response. */
+export function isCollectiveLifeSceneInteraction(text: string): boolean {
+  const value = String(text || "").replace(/\s+/g, "");
+  const sharedActivities = /聚餐|吃饭|晚饭|午饭|早餐|做饭|火锅|烧烤|聚会|团建|生日|庆祝|合照|逛街|购物|旅行|出游|散步|看电影|桌游|唱歌|露营|野餐|接机|送行|集体活动|多人活动/;
+  if (sharedActivities.test(value)) return true;
+  const groupCue = /大家|所有人|全员|全体|你们|我们|一起|一块|一同|同行|集合|碰面|见面|多人/;
+  const activityCue = /吃|喝|做|准备|出去|出门|散步|逛|玩|看|拍照|唱|旅行|庆祝|参加|集合|见面|聊天|坐下|出发/;
+  return groupCue.test(value) && activityCue.test(value);
+}
+
+export type LifeSceneResponderSignal = {
+  characterId: string;
+  activity?: string;
+  awareness?: "unaware" | "suspects" | "aware";
+  personality?: string;
+  mentioned?: boolean;
+  recentSpeakCount?: number;
+  sharedMemoryCount?: number;
+};
+
+function responderSignalScore(signal: LifeSceneResponderSignal | undefined, seed: number): number {
+  if (!signal) return 0;
+  let score = 0;
+  if (signal.mentioned) score += 100;
+  if (signal.awareness === "aware") score += 28;
+  else if (signal.awareness === "suspects") score += 12;
+  else if (signal.awareness === "unaware") score -= 6;
+  const activity = signal.activity || "";
+  if (/聊天|闲聊|等待|休息|吃饭|喝咖啡|做饭|散步|看着|准备|陪伴|观察|玩/.test(activity)) score += 6;
+  if (/睡眠|睡觉|入睡|开会|专注工作|专注学习|离开/.test(activity)) score -= 18;
+  const personality = signal.personality || "";
+  if (/外向|开朗|健谈|活泼|热情|主动|好奇/.test(personality)) score += 5;
+  if (/内向|慢热|寡言|安静|不爱说话/.test(personality)) score -= 2;
+  score += Math.min(12, Math.max(0, signal.sharedMemoryCount || 0) * 2);
+  score -= Math.min(18, Math.max(0, signal.recentSpeakCount || 0) * 5);
+  const nameSeed = [...signal.characterId].reduce((sum, char) => (sum * 31 + char.charCodeAt(0)) >>> 0, 0);
+  score += ((seed ^ nameSeed) % 7) - 3;
+  return score;
+}
+
 /**
- * Build the ordered responder queue for one player-triggered scene turn.
- * Canonical character IDs are de-duplicated before and after selection so the
- * random, explicitly selected and awareness responders can never answer twice.
+ * Flexible scene participation. Ordinary moments use at most two responders;
+ * collective activities can involve up to six. Candidates are ranked by who
+ * was addressed, awareness, current activity, personality, shared experiences
+ * and recent speaking frequency rather than by a fixed rotating order.
  */
 export function buildLifeSceneResponderQueue(input: {
   presentCharacterIds: string[];
@@ -126,19 +167,47 @@ export function buildLifeSceneResponderQueue(input: {
   randomSeed: number;
   selectedCharacterId?: string;
   awarenessCharacterId?: string;
+  mentionedCharacterIds?: string[];
+  candidateSignals?: LifeSceneResponderSignal[];
+  interactionKind?: "ordinary" | "collective";
+  interactionText?: string;
+  maxCollectiveResponders?: number;
 }): string[] {
   const present = [...new Set(input.presentCharacterIds.filter(Boolean))];
-  const selected = input.selectedCharacterId && present.includes(input.selectedCharacterId)
-    ? input.selectedCharacterId : "";
-  const random = input.randomEnabled && present.length
-    ? present[Math.abs(Math.floor(input.randomSeed)) % present.length]
-    : "";
-  const awareness = input.awarenessCharacterId && present.includes(input.awarenessCharacterId)
-    ? input.awarenessCharacterId : "";
-  // Random selection, explicit selection and mention-awareness are independent
-  // response paths. Turning random selection off must not suppress a character
-  // who noticed being addressed; the same character is still deduplicated.
-  return [random, selected, awareness].filter((value, index, all) => Boolean(value) && all.indexOf(value) === index).slice(0, 3);
+  if (!present.length) return [];
+
+  const seed = Math.abs(Math.floor(input.randomSeed));
+  const collective = input.interactionKind === "collective";
+  const wholeGroupRequested = /大家(都|一起)|所有人(都|一起)|全员(都|一起)|全体(都|一起)|所有角色|一个都别少|谁都别落下|都参加|都来|每个人|全都一起/.test(input.interactionText || "");
+  const maxCollective = Math.max(1, Math.min(6, Math.floor(input.maxCollectiveResponders ?? 6)));
+  const targetCount = collective
+    ? Math.min(present.length, maxCollective, wholeGroupRequested ? 6 : Math.max(3, Math.min(5, Math.ceil(present.length * 0.75))))
+    : Math.min(2, present.length);
+
+  const signals = new Map((input.candidateSignals || []).map(signal => [signal.characterId, signal]));
+  const queue: string[] = [];
+  const add = (characterId?: string) => {
+    if (characterId && present.includes(characterId) && !queue.includes(characterId) && queue.length < targetCount) queue.push(characterId);
+  };
+  add(input.selectedCharacterId);
+  for (const characterId of input.mentionedCharacterIds || []) add(characterId);
+  add(input.awarenessCharacterId);
+
+  if (!input.randomEnabled) return queue;
+
+  const remaining = present
+    .filter(characterId => !queue.includes(characterId))
+    .map(characterId => ({
+      characterId,
+      score: responderSignalScore(signals.get(characterId), seed),
+      tie: [...characterId].reduce((sum, char) => sum + char.charCodeAt(0), 0),
+    }))
+    .sort((left, right) => right.score - left.score || ((left.tie + seed) % 97) - ((right.tie + seed) % 97));
+  for (const candidate of remaining) {
+    if (queue.length >= targetCount) break;
+    add(candidate.characterId);
+  }
+  return queue;
 }
 
 export function findActorState(

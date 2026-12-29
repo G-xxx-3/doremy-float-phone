@@ -5,7 +5,7 @@ import { canSeeLifeSceneMessage } from "./life-scene-visibility";
 import { renderUserNameMacro, USER_NAME_MACRO } from "../user-macro";
 import { resolveUserIdentity } from "../settings-storage";
 
-export function buildLifeScenePromptContext(state: VirtualLifeState, scene: LifeSceneState, viewerId?: string, throughMessageId?: string): string {
+export function buildLifeScenePromptContext(state: VirtualLifeState, scene: LifeSceneState, viewerId?: string, throughMessageId?: string, includeCurrentTurnReplies = false): string {
   // 玩家记录在角色记忆里统一用 {{user}}，发送前再解析成该角色当前人设的称呼。
   const playerRefName = resolveUserIdentity(viewerId, "chat")?.name;
   const visibleActorStates = state.actorStates.filter(actor => {
@@ -15,6 +15,9 @@ export function buildLifeScenePromptContext(state: VirtualLifeState, scene: Life
     return scene.participants.some(p => p.ownerType === actor.ownerType && p.ownerId === actor.ownerId);
   });
   const participantIds = scene.participants.map(p => p.ownerId);
+  const presentCharacterIds = scene.participants
+    .filter(participant => participant.ownerType === "character" && participant.activity !== "离开")
+    .map(participant => participant.ownerId);
   const location = state.locations.find(item => item.id === scene.locationId);
   const homeLocations = state.locations.filter(item => item.id === "home" || item.id.startsWith("home-"));
   const allSceneMessages = state.sceneMessages.filter(message =>
@@ -22,7 +25,16 @@ export function buildLifeScenePromptContext(state: VirtualLifeState, scene: Life
     && (!viewerId || canSeeLifeSceneMessage(message, scene, viewerId))
   );
   const throughIndex = throughMessageId ? allSceneMessages.findIndex(message => message.id === throughMessageId) : -1;
-  const prefix = throughIndex >= 0 ? allSceneMessages.slice(0, throughIndex + 1) : allSceneMessages;
+  const boundedPrefix = throughIndex >= 0 ? allSceneMessages.slice(0, throughIndex + 1) : allSceneMessages;
+  // Later responders may see earlier character replies to this exact player turn,
+  // but must never see a subsequent player message that was queued while generation ran.
+  const currentTurnReplies = includeCurrentTurnReplies && throughMessageId
+    ? allSceneMessages.filter(message => message.replyToMessageId === throughMessageId)
+    : [];
+  const prefix = currentTurnReplies.length
+    ? [...boundedPrefix, ...currentTurnReplies.filter(reply => !boundedPrefix.some(message => message.id === reply.id))]
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    : boundedPrefix;
   const cutoffAt = throughIndex >= 0 ? allSceneMessages[throughIndex].createdAt : undefined;
   const cutoffMs = cutoffAt ? Date.parse(cutoffAt) : Number.POSITIVE_INFINITY;
   const prefixMessageIds = new Set(prefix.map(message => message.id));
@@ -55,6 +67,17 @@ export function buildLifeScenePromptContext(state: VirtualLifeState, scene: Life
     .sort((a,b) => b.occurredAt.localeCompare(a.occurredAt))
     .slice(0, 8)
     .reverse();
+  // Only surface interpersonal memories the current character personally shared
+  // with another role who is actually present in this room.
+  const relationshipMemories = viewerId ? state.memories
+    .filter(memory => memory.participants.includes(viewerId)
+      && memory.participants.some(id => id !== viewerId && presentCharacterIds.includes(id))
+      && Date.parse(memory.occurredAt) <= cutoffMs)
+    .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt))
+    .slice(0, 6)
+    .reverse() : [];
+  const relationshipMemoryIds = new Set(relationshipMemories.map(memory => memory.id));
+  const playerSharedMemories = memories.filter(memory => !relationshipMemoryIds.has(memory.id));
   const recentMessages = sceneMessages.slice(-12);
   const turnGroups = new Map<string, { speakerName: string; speakerId: string; isPlayer: boolean; action: string[]; dialogue: string[]; createdAt: string }>();
   for (const message of recentMessages) {
@@ -127,12 +150,14 @@ export function buildLifeScenePromptContext(state: VirtualLifeState, scene: Life
       const subject = asPlayerRecordSubject(entry, state.settings.playerDisplayName);
       return renderUserNameMacro(`- 近期生活记录：${new Date(entry.occurredAt).toLocaleString("zh-CN")}；${subject.actorName || "参与者"}；${subject.title}${entry.details ? "；" + entry.details : ""}`, playerRefName);
     }),
-    memories.length ? "【该角色参与过的共同记忆事实】" : "",
-    ...memories.map(memory => `- ${new Date(memory.occurredAt).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })}：${memory.fact}`),
+    playerSharedMemories.length ? "【该角色与玩家参与过的共同记忆事实】" : "",
+    ...playerSharedMemories.map(memory => `- ${new Date(memory.occurredAt).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })}：${memory.fact}`),
+    relationshipMemories.length ? "【你与当前在场其他角色的共同经历】" : "",
+    ...relationshipMemories.map(memory => `- ${new Date(memory.occurredAt).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })}：${memory.fact}`),
     recentTurns.length ? "【本场景最近发生的对话】" : "",
     ...recentTurns,
     lastCharacterTurnActionOnly ? "【上一轮格式】上一轮只有动作、没有对白；本轮必须至少一句对白。" : "",
-    "注意：计划地点不能替代实际地点；只允许角色使用自己已观察到或有合理渠道得知的信息。场景历史用于保持连续性，不代表所有参与者都知道每件事。",
+    "注意：计划地点不能替代实际地点；只允许角色使用自己已观察到或有合理渠道得知的信息。场景历史用于保持连续性，不代表所有参与者都知道每件事。共同经历只用于理解彼此的熟悉程度和相处方式，不要凭一次共同活动擅自推断恋爱、亲密关系或承诺。",
     "角色可以结合近期互动和关系阶段判断是否要主动发起生活工具。调整行程前先核对这份自己的当前日程、已确认邀约和手动安排；只有本轮互动确实改变计划且符合角色意愿时才调用日程调整工具，不能为了迎合玩家或展示功能而调用。玩家邀请不等于必须接受；角色应给出符合性格、关系与实际时间冲突的真实决定。",
   ];
   return lines.filter(Boolean).join("\n");

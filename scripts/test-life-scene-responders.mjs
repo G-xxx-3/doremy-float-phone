@@ -12,23 +12,23 @@ vm.runInNewContext(compiled, {
   module: moduleBox, exports: moduleBox.exports,
   console, JSON, Set, Map, Array, String, Number, Boolean, RegExp, Date, Math,
 }, { filename: "life-engine.cjs" });
-const { buildLifeSceneResponderQueue, findCurrentLifeScene, findLifeSceneForLocation, mergeLifeSceneParticipants } = moduleBox.exports;
+const { buildLifeSceneResponderQueue, findCurrentLifeScene, findLifeSceneForLocation, mergeLifeSceneParticipants, isCollectiveLifeSceneInteraction } = moduleBox.exports;
 
 assert.deepEqual(
   Array.from(buildLifeSceneResponderQueue({
     presentCharacterIds: ["a", "b", "c"], randomEnabled: true, randomSeed: 1,
     selectedCharacterId: "a", awarenessCharacterId: "c",
   })),
-  ["b", "a", "c"],
-  "random + specified + awareness can produce three distinct responders in order",
+  ["a", "c"],
+  "the explicitly selected and aware characters lead an ordinary interaction",
 );
 assert.deepEqual(
   Array.from(buildLifeSceneResponderQueue({
     presentCharacterIds: ["a", "b", "c"], randomEnabled: true, randomSeed: 1,
     selectedCharacterId: "b", awarenessCharacterId: "b",
   })),
-  ["b"],
-  "the same character selected by all three routes must respond only once",
+  ["b", "a"],
+  "a character selected by multiple routes appears only once and ordinary turns remain capped at two",
 );
 assert.deepEqual(
   Array.from(buildLifeSceneResponderQueue({
@@ -36,15 +36,15 @@ assert.deepEqual(
     selectedCharacterId: "a", awarenessCharacterId: "c",
   })),
   ["a", "c"],
-  "manual mode keeps the specified and independently aware characters without random selection",
+  "manual mode keeps the specified and independently aware characters without random additions",
 );
 assert.deepEqual(
   Array.from(buildLifeSceneResponderQueue({
     presentCharacterIds: ["a", "b"], randomEnabled: true, randomSeed: 0,
     awarenessCharacterId: "b",
   })),
-  ["a", "b"],
-  "random mode can add a separate awareness responder",
+  ["b", "a"],
+  "random mode can add another present character after the awareness responder",
 );
 assert.deepEqual(
   Array.from(buildLifeSceneResponderQueue({
@@ -54,6 +54,52 @@ assert.deepEqual(
   [],
   "non-present characters are never queued",
 );
+assert.deepEqual(
+  Array.from(buildLifeSceneResponderQueue({
+    presentCharacterIds: ["a", "b", "c", "d", "e", "f", "g"],
+    randomEnabled: true, randomSeed: 19, interactionKind: "collective",
+    interactionText: "大家都一起吃火锅，谁都别落下",
+  })),
+  ["a", "b", "c", "d", "e", "f"],
+  "an explicit whole-group event can include six distinct characters, never more than six",
+);
+assert.equal(
+  buildLifeSceneResponderQueue({
+    presentCharacterIds: ["a", "b", "c", "d", "e", "f", "g", "h"],
+    randomEnabled: true, randomSeed: 3, interactionKind: "collective", interactionText: "一起吃饭",
+  }).length,
+  5,
+  "ordinary collective activities use a variable 3–5 responders instead of automatically filling every seat",
+);
+assert.deepEqual(
+  Array.from(buildLifeSceneResponderQueue({
+    presentCharacterIds: ["a", "b", "c"], randomEnabled: true, randomSeed: 0,
+    candidateSignals: [
+      { characterId: "a", recentSpeakCount: 3 },
+      { characterId: "b", activity: "正在闲聊", sharedMemoryCount: 3 },
+      { characterId: "c" },
+    ],
+  })),
+  ["b", "c"],
+  "shared experiences and current activity can raise a candidate while recent speakers rotate naturally",
+);
+assert.equal(isCollectiveLifeSceneInteraction("大家都一起去吃火锅"), true,
+  "group dinner language is classified as a collective scene");
+assert.equal(isCollectiveLifeSceneInteraction("我们什么时候下班"), false,
+  "a casual use of ‘we’ without a shared activity does not automatically trigger a group scene");
+
+const lifeApp = readFileSync(new URL("../components/life/life-engine-app.tsx", import.meta.url), "utf8");
+assert.match(lifeApp, /maxCollectiveResponders:\s*6/, "the life app passes the six-character collective cap");
+assert.match(lifeApp, /buildLifeScenePromptContext\(stateRef\.current, turnScene, target\.id, pendingTurn\?\.messageId, isFollowUpResponder\)/, "later responders receive earlier replies from the current turn without exposing later queued player turns");
+assert.match(lifeApp, /remainingResponders\.length[\s\S]*?这次选择先听着/, "a silent character does not stop other queued participants from responding");
+const scenePrompt = readFileSync(new URL("../lib/life/life-scene-prompt.ts", import.meta.url), "utf8");
+assert.match(scenePrompt, /与你与当前在场其他角色的共同经历|你与当前在场其他角色的共同经历/, "the scene prompt includes relationship memories shared with present characters");
+const chatEngine = readFileSync(new URL("../lib/chat-engine.ts", import.meta.url), "utf8");
+assert.match(chatEngine, /语音\/视频通话的记忆连续性/, "voice/video calls receive explicit cross-mode memory continuity guidance");
+const voiceCall = readFileSync(new URL("../components/chat/voice-call-screen.tsx", import.meta.url), "utf8");
+const videoCall = readFileSync(new URL("../components/chat/video-call-screen.tsx", import.meta.url), "utf8");
+assert.match(voiceCall, /appTags:\s*\["chat",\s*"voice"\]/, "voice calls use the shared chat generation and memory path");
+assert.match(videoCall, /appTags:\s*\["chat",\s*"video"\]/, "video calls use the shared chat generation and memory path");
 
 
 const foregroundRoom = findCurrentLifeScene([
@@ -133,7 +179,6 @@ assert.deepEqual(
 assert.equal(mergedParticipants.find(item => item.ownerId === "player").activity, "刚来到这里");
 assert.equal(mergedParticipants.find(item => item.ownerId === "a").awarenessByActorId.b, "aware");
 
-const lifeApp = readFileSync(new URL("../components/life/life-engine-app.tsx", import.meta.url), "utf8");
 assert.doesNotMatch(lifeApp, /setSelectedLocationId\(currentPlayerLocation\.id\)/,
   "background schedule settlement must never switch the room currently viewed by the player");
 assert.match(lifeApp, /life:last-viewed-location/,

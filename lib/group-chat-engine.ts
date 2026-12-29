@@ -136,17 +136,20 @@ export function annotateGroupHistory(
 
 /**
  * Parse the LLM output in [角色名]: format into per-character results.
- * Falls back: if no known name prefix found, assigns entire output to the first member.
+ * Multi-member output without a speaker label is rejected instead of misattributed to the first member.
  */
 export function parseGroupChatResponse(
     text: string,
     nameToId: Map<string, string>,
 ): { characterId: string; characterName: string; responseText: string }[] {
     const names = [...nameToId.keys()];
-    // 通用切分：任何 [名字]: 行都开启新段落——包括被踢成员、冒用的用户名或
-    // 幻觉名字。未知名字的段落随后被 nameToId 校验整段丢弃，防止其内容以
-    // 字面文本粘进上一个合法角色的气泡（或经兜底逻辑错挂到第一个成员头上）。
-    const pattern = /^\[([^\]\n]{1,32})\]:\s*/;
+    // 优先识别当前群成员的精确名称，兼容模型偶尔省略方括号或使用中文冒号。
+    // 同时保留未知 [名字]: 段落的切分能力，避免幻觉角色的正文粘进上一位成员气泡。
+    const escapedKnownNames = names
+        .sort((a, b) => b.length - a.length)
+        .map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    const knownNamePattern = escapedKnownNames.length > 0 ? escapedKnownNames.join("|") : "(?!)";
+    const pattern = new RegExp(String.raw`^(?:\[([^\]\n]{1,32})\]|\*\*(${knownNamePattern})\*\*|(${knownNamePattern}))\s*[:：]\s*`);
 
     const segments: { name: string; lines: string[] }[] = [];
     let currentName: string | null = null;
@@ -154,7 +157,7 @@ export function parseGroupChatResponse(
     for (const line of text.split("\n")) {
         const match = line.match(pattern);
         if (match) {
-            const name = match[1].trim();
+            const name = (match[1] || match[2] || match[3]).trim();
             const rest = line.slice(match[0].length);
             currentName = name;
             segments.push({ name, lines: [rest] });
@@ -164,11 +167,12 @@ export function parseGroupChatResponse(
     }
 
     if (segments.length === 0) {
-        // Fallback: no [Name]: prefix found — assign to first member
-        const firstName = names[0];
-        if (!firstName) return [];
-        const charId = nameToId.get(firstName)!;
-        return [{ characterId: charId, characterName: firstName, responseText: text.trim() }];
+        // 单成员会话可以安全地省略说话人标签；多人群聊绝不能把未标注文本
+        // 猜测性地挂到第一位成员，否则会造成角色错位和“替别人说话”。
+        if (names.length !== 1) return [];
+        const onlyName = names[0];
+        const charId = nameToId.get(onlyName)!;
+        return [{ characterId: charId, characterName: onlyName, responseText: text.trim() }];
     }
 
     const rawResults: { characterId: string; characterName: string; responseText: string }[] = [];
@@ -493,6 +497,15 @@ async function buildGroupChatPromptMessages(
         offlineSummaryTag: preset?.story_summary_tag?.trim() || "summary",
         nativeToolHistory: usesNativeActions,
     });
+    // Fixed style for online group chat only; life-scene has its own prompt path.
+    llmMessages.push({ role: "system", content: [
+        "【线上微信群聊固定规则】当前是线上即时通讯群聊，不是线下生活现场、小说或剧本。",
+        "只输出角色真正会发送的聊天消息：自然口语、短句、碎片化，直接回应用户最近一条消息或群内最近的相关内容。",
+        "禁止小说式动作、神态、心理、环境、镜头、旁白和舞台指示；不要用括号、星号或第三人称叙述描写角色正在做什么。",
+        "角色之间可以互相接话、打断、调侃、反驳和追问；不要机械轮流发言，不相关的角色可以不说话。",
+        "允许同一角色连续发送几条短消息；不要每个人都重复回答用户，不要自顾自推进无关剧情。",
+        "严格保留系统要求的角色名输出标记及必要的工具/富媒体指令。",
+    ].join("\n") });
     if (promptProfile?.output === "plain_text") {
         llmMessages.push({
             role: "system",
