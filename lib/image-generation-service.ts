@@ -206,6 +206,19 @@ function buildImageUrl(baseUrl: string, mode: "generations" | "edits"): string {
   return `${normalizeBaseUrl(trimmed)}/images/${mode}`;
 }
 
+/**
+ * 阿里云百炼（DashScope / Model Studio）等「OpenAI 兼容」服务没有
+ * /images/edits 这个 multipart 端点，图生图同样走 /images/generations，
+ * 参考图放在 JSON 体的 image 字段。官方 OpenAI 与多数兼容服务仍走 multipart，
+ * 因此这里只针对阿里系域名做特判，避免影响其他服务商。
+ */
+function isJsonImageFieldProvider(baseUrl: string, model?: string): boolean {
+  const host = baseUrl.trim().replace(/^https?:\/\//i, "").split("/")[0];
+  if (/(^|\.)(aliyuncs\.com|alibabacloud\.com|maas\.aliyuncs\.com)$/i.test(host)) return true;
+  const modelName = (model || "").trim().toLowerCase();
+  return /^(wanx|wan\d|qwen-image|qwen-vl-image)/i.test(modelName);
+}
+
 function buildModelsUrl(baseUrl: string): string {
   const trimmed = baseUrl.trim().replace(/\/+$/, "");
   if (/\/models$/i.test(trimmed)) return trimmed;
@@ -399,12 +412,15 @@ async function generateImageDirect(params: {
   const { settings, prompt, referenceImageDataUrls, signal, proxyBaseUrl } = params;
   throwIfAborted(signal);
   const hasReference = referenceImageDataUrls.length > 0;
-  const url = buildImageUrl(proxyBaseUrl || settings.baseUrl, hasReference ? "edits" : "generations");
+  // 阿里云百炼等「OpenAI 兼容」服务没有 /images/edits 这个 multipart 端点，
+  // 图生图同样走 /images/generations，参考图放在 JSON 的 image 字段。
+  const useJsonImageField = isJsonImageFieldProvider(settings.baseUrl, settings.model);
+  const url = buildImageUrl(proxyBaseUrl || settings.baseUrl, hasReference && !useJsonImageField ? "edits" : "generations");
   const headers: Record<string, string> = { Authorization: `Bearer ${settings.apiKey}` };
   if (proxyBaseUrl) headers["x-upstream-base-url"] = normalizeBaseUrl(settings.baseUrl);
   let body: BodyInit;
 
-  if (hasReference) {
+  if (hasReference && !useJsonImageField) {
     const convertedReferences = referenceImageDataUrls.map(dataUrl => dataUrlToBlob(dataUrl));
     const invalidIndex = convertedReferences.findIndex(reference => !reference);
     if (invalidIndex >= 0) throw new Error(`第 ${invalidIndex + 1} 张参考图格式无效`);
@@ -423,12 +439,18 @@ async function generateImageDirect(params: {
     body = form;
   } else {
     headers["Content-Type"] = "application/json";
-    body = JSON.stringify({
+    const payload: Record<string, unknown> = {
       model: settings.model,
       prompt,
       ...(settings.size && settings.size !== "auto" ? { size: settings.size } : {}),
       ...(settings.quality && settings.quality !== "auto" ? { quality: settings.quality } : {}),
-    });
+    };
+    if (hasReference && useJsonImageField) {
+      payload.image = referenceImageDataUrls.length === 1
+        ? referenceImageDataUrls[0]
+        : referenceImageDataUrls;
+    }
+    body = JSON.stringify(payload);
   }
 
   // 总超时 360s,外部 signal 联动;防止上游悬挂导致界面永久转圈。

@@ -64,6 +64,23 @@ function buildImageUrl(baseUrl: string, mode: "generations" | "edits"): string {
   return `${normalizeBaseUrl(trimmed)}/images/${mode}`;
 }
 
+/**
+ * 阿里云百炼（DashScope / Model Studio）等「OpenAI 兼容」服务的特征：
+ * 它们没有 /images/edits 这个 multipart 端点，图生图同样走
+ * /images/generations，参考图放在 JSON 体的 image 字段。
+ * 官方 OpenAI 与多数兼容服务（如 SiliconFlow）仍使用 multipart，
+ * 因此这里只针对阿里系域名做特判，避免影响其他服务商。
+ *
+ * 模型名也参与判断：通过 302.ai 之类的中转站访问时域名是中转站的，
+ * 但阿里系模型（wanx / qwen-image）依然需要 JSON 的 image 字段。
+ */
+function isJsonImageFieldProvider(baseUrl: string, model?: string): boolean {
+  const host = baseUrl.trim().replace(/^https?:\/\//i, "").split("/")[0];
+  if (/(^|\.)(aliyuncs\.com|alibabacloud\.com|maas\.aliyuncs\.com)$/i.test(host)) return true;
+  const modelName = (model || "").trim().toLowerCase();
+  return /^(wanx|wan\d|qwen-image|qwen-vl-image)/i.test(modelName);
+}
+
 function dataUrlToBlob(dataUrl: string): { blob: Blob; mimeType: string } | null {
   const match = /^data:([^;]+);base64,([\s\S]+)$/.exec(dataUrl);
   if (!match) return null;
@@ -314,11 +331,16 @@ async function runImageGeneration(input: ImageGenerationRequest): Promise<{ stat
     if (!model) return { status: 400, body: { error: "缺少模型名" } };
     if (!prompt) return { status: 400, body: { error: "缺少提示词" } };
 
-    const url = buildImageUrl(baseUrl, hasReference ? "edits" : "generations");
+    // 阿里云百炼等「OpenAI 兼容」服务不提供 /images/edits 这个 multipart 端点，
+    // 图生图同样走 /images/generations，参考图放在 JSON 的 image 字段里
+    // （单张传字符串，多张传数组，元素为公网 URL 或 base64 data URL）。
+    // 只有真正的 OpenAI 官方接口才使用 multipart 上传到 /images/edits。
+    const useJsonImageField = isJsonImageFieldProvider(baseUrl, model);
+    const url = buildImageUrl(baseUrl, hasReference && !useJsonImageField ? "edits" : "generations");
     const headers: Record<string, string> = { Authorization: `Bearer ${apiKey}` };
     let body: BodyInit;
 
-    if (hasReference) {
+    if (hasReference && !useJsonImageField) {
       if (referenceImageDataUrls.length > 16) {
         return { status: 400, body: { error: "最多支持 16 张身份参考图" } };
       }
@@ -340,12 +362,21 @@ async function runImageGeneration(input: ImageGenerationRequest): Promise<{ stat
       body = form;
     } else {
       headers["Content-Type"] = "application/json";
-      body = JSON.stringify({
+      const payload: Record<string, unknown> = {
         model,
         prompt,
         ...(input.size && input.size !== "auto" ? { size: input.size } : {}),
         ...(input.quality && input.quality !== "auto" ? { quality: input.quality } : {}),
-      });
+      };
+      if (hasReference && useJsonImageField) {
+        if (referenceImageDataUrls.length > 16) {
+          return { status: 400, body: { error: "最多支持 16 张身份参考图" } };
+        }
+        payload.image = referenceImageDataUrls.length === 1
+          ? referenceImageDataUrls[0]
+          : referenceImageDataUrls;
+      }
+      body = JSON.stringify(payload);
     }
 
     const controller = new AbortController();
