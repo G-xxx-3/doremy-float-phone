@@ -16,11 +16,14 @@
 // 退出码非 0 = 助手重组结果与小手机不一致。
 
 import { register } from "node:module";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
-const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+// 用 fileURLToPath 取路径：new URL(...).pathname 在 Windows 上会返回
+// "/D:/dir/name" 形式（带前导斜杠且 URL 编码），拼进 path.resolve 后
+// 会变成 "D:\D:\dir\name"，导致后续 import 找不到模块。
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 // weixin-cloud-sync 是 TS 且依赖浏览器侧模块，注册一个即时转译 + 桩件的加载器跑起来。
 const hooks = `
