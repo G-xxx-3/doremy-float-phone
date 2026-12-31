@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from "next/server";
 import { ProxyAgent, type Dispatcher } from "undici";
 import JSZip from "jszip";
 import {
-  ImageGenerationError,
   extractImagePayload,
   requestImageWithRetry,
 } from "@/lib/image-generation-resilience";
@@ -394,8 +393,9 @@ async function runImageGeneration(input: ImageGenerationRequest): Promise<{ stat
         );
     } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        const status = err instanceof ImageGenerationError && err.status ? err.status : 502;
-        return { status: status >= 400 && status < 600 ? 502 : 502, body: { error: message } };
+        // 统一以 502 返回给前端：错误文本已在 executeImageGeneration 里翻成可读中文，
+        // 由前端展示，这里只负责标明「上游出错」。
+        return { status: 502, body: { error: message } };
     }
 
     const contentType = (res.headers.get("content-type") || "").toLowerCase();

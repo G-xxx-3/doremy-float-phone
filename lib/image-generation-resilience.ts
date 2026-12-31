@@ -207,7 +207,7 @@ export function extractImagePayload(json: unknown): {
     };
 }
 
-export type ImageRequestAttempt = () => Promise<Response>;
+export type ImageRequestAttempt = (fetchImpl: typeof fetch) => Promise<Response>;
 
 export type ImageRequestRetryOptions = {
     /** 最大尝试次数（含首次）。默认 3。 */
@@ -260,12 +260,12 @@ export async function requestImageWithRetry(
         }
         const controller = new AbortController();
         let timedOut = false;
-        const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
         const onOuterAbort = () => controller.abort();
         options.signal?.addEventListener("abort", onOuterAbort, { once: true });
 
         try {
-            const response = await attempt.call(null);
+            const response = await attempt.call(null, fetchImpl);
             if (response.ok) {
                 return response;
             }

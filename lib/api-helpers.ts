@@ -397,7 +397,11 @@ function extractGeminiVisibleText(parts: unknown): string | null {
     return visible || null;
 }
 
-export function extractLLMContent(data: Record<string, unknown>, provider?: string): string | null {
+export function extractLLMContent(
+    data: Record<string, unknown>,
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    provider?: string,
+): string | null {
     if (!data) return null;
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any

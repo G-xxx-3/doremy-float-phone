@@ -162,52 +162,70 @@ function responderSignalScore(signal: LifeSceneResponderSignal | undefined, seed
  * and recent speaking frequency rather than by a fixed rotating order.
  */
 export function buildLifeSceneResponderQueue(input: {
-  presentCharacterIds: string[];
-  randomEnabled: boolean;
-  randomSeed: number;
-  selectedCharacterId?: string;
-  awarenessCharacterId?: string;
-  mentionedCharacterIds?: string[];
-  candidateSignals?: LifeSceneResponderSignal[];
-  interactionKind?: "ordinary" | "collective";
-  interactionText?: string;
-  maxCollectiveResponders?: number;
+    presentCharacterIds: string[];
+    randomEnabled: boolean;
+    randomSeed: number;
+    /** 单独指定的发言角色（兼容旧调用方）。 */
+    selectedCharacterId?: string;
+    /**
+     * 本次用户明确选中的多个角色（多选场景）。
+     * 选中的角色都应有机会发言，且优先于随机补充。
+     */
+    selectedCharacterIds?: string[];
+    awarenessCharacterId?: string;
+    mentionedCharacterIds?: string[];
+    candidateSignals?: LifeSceneResponderSignal[];
+    interactionKind?: "ordinary" | "collective";
+    interactionText?: string;
+    maxCollectiveResponders?: number;
+    /** 普通互动中，被明确选中的角色最多允许几个人发言。 */
+    maxSelectedResponders?: number;
 }): string[] {
-  const present = [...new Set(input.presentCharacterIds.filter(Boolean))];
-  if (!present.length) return [];
+    const present = [...new Set(input.presentCharacterIds.filter(Boolean))];
+    if (!present.length) return [];
 
-  const seed = Math.abs(Math.floor(input.randomSeed));
-  const collective = input.interactionKind === "collective";
-  const wholeGroupRequested = /大家(都|一起)|所有人(都|一起)|全员(都|一起)|全体(都|一起)|所有角色|一个都别少|谁都别落下|都参加|都来|每个人|全都一起/.test(input.interactionText || "");
-  const maxCollective = Math.max(1, Math.min(6, Math.floor(input.maxCollectiveResponders ?? 6)));
-  const targetCount = collective
-    ? Math.min(present.length, maxCollective, wholeGroupRequested ? 6 : Math.max(3, Math.min(5, Math.ceil(present.length * 0.75))))
-    : Math.min(2, present.length);
+    const seed = Math.abs(Math.floor(input.randomSeed));
+    const collective = input.interactionKind === "collective";
+    const wholeGroupRequested = /大家(都|一起)|所有人(都|一起)|全员(都|一起)|全体(都|一起)|所有角色|一个都别少|谁都别落下|都参加|都来|每个人|全都一起/.test(input.interactionText || "");
+    const maxCollective = Math.max(1, Math.min(6, Math.floor(input.maxCollectiveResponders ?? 6)));
+    // 用户明确选中的角色：多人见面时每个被选的人都应有机会发言，
+    // 不能因为「普通互动只让两个人说话」而被无声地砍掉。
+    const explicitlySelected = [...new Set([
+        ...(input.selectedCharacterIds || []),
+        ...(input.selectedCharacterId ? [input.selectedCharacterId] : []),
+    ].filter(Boolean))].filter(id => present.includes(id));
+    const maxSelected = Math.max(1, Math.min(6, Math.floor(input.maxSelectedResponders ?? 6)));
+    // 选中人数决定了本轮最少要有多少角色发言；集体活动再按人数比例放大。
+    const selectedFloor = Math.min(present.length, Math.min(explicitlySelected.length, maxSelected));
+    const targetCount = collective
+        ? Math.min(present.length, maxCollective, wholeGroupRequested ? 6 : Math.max(3, Math.min(5, Math.ceil(present.length * 0.75))))
+        : Math.min(present.length, Math.max(2, selectedFloor));
 
-  const signals = new Map((input.candidateSignals || []).map(signal => [signal.characterId, signal]));
-  const queue: string[] = [];
-  const add = (characterId?: string) => {
-    if (characterId && present.includes(characterId) && !queue.includes(characterId) && queue.length < targetCount) queue.push(characterId);
-  };
-  add(input.selectedCharacterId);
-  for (const characterId of input.mentionedCharacterIds || []) add(characterId);
-  add(input.awarenessCharacterId);
+    const signals = new Map((input.candidateSignals || []).map(signal => [signal.characterId, signal]));
+    const queue: string[] = [];
+    const add = (characterId?: string) => {
+        if (characterId && present.includes(characterId) && !queue.includes(characterId) && queue.length < targetCount) queue.push(characterId);
+    };
+    // 明确选中的角色优先入场。
+    for (const characterId of explicitlySelected) add(characterId);
+    for (const characterId of input.mentionedCharacterIds || []) add(characterId);
+    add(input.awarenessCharacterId);
 
-  if (!input.randomEnabled) return queue;
+    if (!input.randomEnabled) return queue;
 
-  const remaining = present
-    .filter(characterId => !queue.includes(characterId))
-    .map(characterId => ({
-      characterId,
-      score: responderSignalScore(signals.get(characterId), seed),
-      tie: [...characterId].reduce((sum, char) => sum + char.charCodeAt(0), 0),
-    }))
-    .sort((left, right) => right.score - left.score || ((left.tie + seed) % 97) - ((right.tie + seed) % 97));
-  for (const candidate of remaining) {
-    if (queue.length >= targetCount) break;
-    add(candidate.characterId);
-  }
-  return queue;
+    const remaining = present
+        .filter(characterId => !queue.includes(characterId))
+        .map(characterId => ({
+            characterId,
+            score: responderSignalScore(signals.get(characterId), seed),
+            tie: [...characterId].reduce((sum, char) => sum + char.charCodeAt(0), 0),
+        }))
+        .sort((left, right) => right.score - left.score || ((left.tie + seed) % 97) - ((right.tie + seed) % 97));
+    for (const candidate of remaining) {
+        if (queue.length >= targetCount) break;
+        add(candidate.characterId);
+    }
+    return queue;
 }
 
 export function findActorState(

@@ -2641,6 +2641,13 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
         .map(message => `${message.action || ""} ${message.dialogue || ""}`),
     ].join("\n");
     const interactionKind = isCollectiveLifeSceneInteraction(sceneInteractionText) ? "collective" : "ordinary";
+    // 用户主动邀请/带过来的角色（同行标记 companion-follow-*）必须都在本轮有发言机会。
+    // 此前多选邀请的信息在调度层丢失，导致「选了 3~4 个角色却只有 1~2 个回话」。
+    const invitedCompanionIds = presentCharacters.filter(characterId => stateRef.current.schedules.some(slot =>
+      slot.ownerType === "character"
+      && resolveLifeCharacterId(slot.ownerId) === characterId
+      && slot.id.startsWith("companion-follow-")
+    ));
     const recentSceneMessages = stateRef.current.sceneMessages
       .filter(message => message.sceneId === turnScene.id && message.role !== "system")
       .slice(-12);
@@ -2685,6 +2692,11 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
             randomEnabled: settings.randomSceneResponses !== false,
             randomSeed: stableSeed,
             selectedCharacterId: selectedSpeakerId ? resolveLifeCharacterId(selectedSpeakerId) : undefined,
+            // 本次明确选中的多个角色（含用户多选邀请来的同行角色）
+            selectedCharacterIds: Array.from(new Set([
+              ...invitedCompanionIds,
+              ...(selectedSpeakerId ? [resolveLifeCharacterId(selectedSpeakerId)] : []),
+            ])).filter(Boolean),
             awarenessCharacterId: awarenessResponder || undefined,
             mentionedCharacterIds: mentionedCharacters,
             candidateSignals,
@@ -2778,9 +2790,16 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
         collectiveSceneTurn
           ? "【线下生活现场·集体互动】这是多人共同活动。通常让 3—5 名最相关的在场角色参与，明确要求全员时最多可有 6 名角色参与；不要求每人都发言。角色之间可以互相接话、照顾、调侃、反驳或讨论，不要把每个人都写成单独向玩家汇报。"
           : "【线下生活现场·自然互动】优先由最相关的角色回应，必要时允许另一名在场角色自然插话；其他人可以继续自己的活动，不要为了凑人数强行发言。",
+        // 用户明确邀请了多个角色时，这些角色都是「被邀请的同伴」，
+        // 本轮应各自有自己的表现，而不是只由一个人代表全场回应。
+        invitedCompanionIds.length > 1
+          ? `【本次邀请的同伴】玩家这次主动邀请了 ${invitedCompanionIds.length} 名角色一起在场。他们都是被邀请的同伴，本轮应各自有符合性格的反应或话题，不要只让其中一个人代表全场回答，也不要让每个人都重复回应玩家同一句话。`
+          : "",
         isFollowUpResponder
           ? "【同一轮的后续角色】先读前面在场角色刚刚说过的话，再判断自己是否有自然的回应。可以直接回应角色本人、补充信息、不同意、开玩笑或追问；不要复述前一人的内容，也不要每个人都重复回答玩家同一句话。没有必要插话时可以保持安静。"
           : "【现场对话节奏】优先形成自然的多人交流，不要机械按名单轮流发言；角色可以打断、接话，也可以只做出简短动作而暂时不说话。",
+        "【角色主动性】角色不只是在回应玩家：他们可以主动发起话题、和另一名角色聊天、评论别人刚说的话、或继续自己手上的事。角色之间聊自己的事情是自然的，不必每句都对着玩家说。",
+        "【避免复读】不同角色之间不要说出完全相同的句子，即使在回应同一个话题，也要各自用自己的语气和说法；想接别人的话时用你自己的话重新说一遍。",
         "动作与场景必须连续：沿用当前人物所在位置、姿势、手中物品和已经发生的动作；动作发生变化时给出自然衔接，不要每轮重置站位、凭空新增道具或让角色瞬移。",
         "线下生活现场允许自然的动作、神态和环境细节，但必须服务于当前互动；保持人物位置、动作、道具和事件连续，不要写成脱离现场的长篇小说。",
         settings.keepDialogueConcise ? "保持实时互动：对白自然简洁，必要时附带少量可观察动作。" : "允许适度展开，但仍保持实时互动感。",
@@ -3823,12 +3842,17 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
     if (slot.source !== "manual" && slot.source !== "character-tool") { setNotice("系统生成的计划可以编辑；目前只允许删除手动添加或角色主动调整的日程。"); return; }
     const current = stateRef.current;
     const now = new Date().toISOString();
+    // 删除后用一个「墓碑」条目占住该时段，防止每周自动生成把被删掉的安排
+    // 重新创建出来（用户反馈「删了又长出来」）。
+    // source 必须是 character-tool：自动生成器的 replaceableFreeTime 判定
+    // 会跳过 source=character-tool 的自由活动，把它当成用户主动的取消标记；
+    // 若沿用 weekly-generation，下一轮生成就会把它覆盖回去。
     const restoredFreeTime: LifeScheduleSlot = {
       ...slot,
-      id: id("restored-free-time"),
+      id: "life-user-free-" + slot.ownerId + "-" + new Date(slot.startAt).getTime() + "-" + Math.random().toString(36).slice(2, 9),
       title: "自由活动",
       kind: "free-time",
-      source: "weekly-generation",
+      source: "character-tool",
       updatedAt: now,
     };
     let next: VirtualLifeState = {
