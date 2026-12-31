@@ -53,7 +53,7 @@ import { GiftPickerModal } from "./gift-picker-modal";
 import { ConfirmDialog } from "@/components/ui/modal";
 import { deleteWeixinCloudMessagesFromCloud, emitWeixinSyncToast, syncAllWeixinBotRuntimesToCloud } from "@/lib/weixin-cloud-sync";
 import { loadBindingConfig, loadPresets, loadRegexes, resolveBinding, resolveUserIdentity, USER_IDENTITIES_UPDATED_EVENT } from "@/lib/settings-storage";
-import { generateGroupChatCompletion, generateGroupOfflineChatCompletion, parseGroupChatResponse, buildEditableGroupRoundText } from "@/lib/group-chat-engine";
+import { generateGroupChatCompletion, generateGroupOfflineChatCompletion, parseGroupChatResponseDeduplicated, buildEditableGroupRoundText } from "@/lib/group-chat-engine";
 import { appendChatOfflineTurn, deleteChatOfflineTurn, deleteChatOfflineTurnsFrom, extractThinkingTag, loadChatOfflineTurns, parseOfflineResponse, saveChatOfflineTurns, updateChatOfflineTurn, type ChatOfflineTurn } from "@/lib/chat-offline-storage";
 import { applyDisplayRegex, applyEditRegex } from "@/lib/llm-prompt-assembler";
 import { scheduleFollowUp, cancelFollowUp, cancelBackgroundGeneration, isBackgroundReplyGenerating } from "@/lib/follow-up-service";
@@ -3574,7 +3574,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                                 streamParseFrameRef.current = 0;
                                 if (!isCurrentGeneration()) return;
                                 const nameToId = new Map(groupCharacters.map(item => [item.name, item.id]));
-                                const rawParts = parseGroupChatResponse(streamAccumRef.current, nameToId);
+                                const rawParts = parseGroupChatResponseDeduplicated(streamAccumRef.current, nameToId);
                                 const parts = rawParts
                                     .filter(item => item.responseText.trim())
                                     .map(item => ({
@@ -4008,7 +4008,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                             streamParseFrameRef.current = 0;
                             if (!isCurrentGeneration()) return;
                             const nameToId = new Map(groupCharacters.map(item => [item.name, item.id]));
-                            const rawParts = parseGroupChatResponse(streamAccumRef.current, nameToId);
+                            const rawParts = parseGroupChatResponseDeduplicated(streamAccumRef.current, nameToId);
                             const parts = rawParts
                                 .filter(item => item.responseText.trim())
                                 .map(item => ({
@@ -4119,7 +4119,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                     onNativeToolAssistantTurn: async ({ content, rawContent, reasoning, openRouterReasoningDetails, toolCalls }) => {
                         if (!isCurrentGeneration()) return;
                         const nameToId = new Map(groupCharacters.map(item => [item.name, item.id]));
-                        const visibleResults = parseGroupChatResponse(content, nameToId)
+                        const visibleResults = parseGroupChatResponseDeduplicated(content, nameToId)
                             .filter(item => item.responseText.trim());
                         if (visibleResults.length > 0) {
                             await processGroupParts(visibleResults, setMessages, generationGuard, reasoning, { instantReveal: isSessionStreamingEnabled(session, true) });
@@ -5112,7 +5112,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                 showChatToast("群聊编辑内容需要保留 [角色名]: 前缀");
                 return;
             }
-            const segments = parseGroupChatResponse(editedResponseContent, nameToId);
+            const segments = parseGroupChatResponseDeduplicated(editedResponseContent, nameToId);
             if (segments.length === 0) {
                 showChatToast("没有识别到可编辑的群聊成员前缀");
                 return;

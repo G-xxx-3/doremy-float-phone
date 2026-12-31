@@ -2,6 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { ProxyAgent, type Dispatcher } from "undici";
 import JSZip from "jszip";
 import {
+  ImageGenerationError,
+  extractImagePayload,
+  requestImageWithRetry,
+} from "@/lib/image-generation-resilience";
+import {
   NOVELAI_DEFAULT_MODEL,
   getNovelAiResolution,
   isNovelAiNoiseSchedule,
@@ -379,30 +384,44 @@ async function runImageGeneration(input: ImageGenerationRequest): Promise<{ stat
       body = JSON.stringify(payload);
     }
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 120_000);
+    // 带重试与超时的请求执行器：网络抖动 / 429 限流 / 5xx 上游故障会自动
+    // 重试（指数退避），4xx 参数与鉴权错误则立即失败并给出可读原因。
     let res: Response;
     try {
-      res = await externalFetch(url, { method: "POST", headers, body, signal: controller.signal });
-    } finally {
-      clearTimeout(timeout);
+        res = await requestImageWithRetry(
+            () => externalFetch(url, { method: "POST", headers, body }),
+            { maxAttempts: 3, timeoutMs: 120_000, baseDelayMs: 1200 },
+        );
+    } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const status = err instanceof ImageGenerationError && err.status ? err.status : 502;
+        return { status: status >= 400 && status < 600 ? 502 : 502, body: { error: message } };
     }
 
     const contentType = (res.headers.get("content-type") || "").toLowerCase();
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      return { status: 502, body: { error: `生图 API 错误 ${res.status}: ${errText.slice(0, 600)}` } };
-    }
-
     if (contentType.startsWith("image/")) {
-      const buffer = Buffer.from(await res.arrayBuffer());
-      return { status: 200, body: { b64: buffer.toString("base64"), mimeType: contentType } };
+        const buffer = Buffer.from(await res.arrayBuffer());
+        return { status: 200, body: { b64: buffer.toString("base64"), mimeType: contentType } };
     }
 
-    const json = await res.json();
+    let json: unknown;
+    try {
+        json = await res.json();
+    } catch {
+        const raw = await res.text().catch(() => "");
+        return { status: 502, body: { error: `生图 API 返回的不是合法 JSON${raw ? `：${raw.slice(0, 200)}` : ""}` } };
+    }
     const extracted = extractFromObject(json);
     if (!extracted) {
-      return { status: 502, body: { error: `生图 API 返回中没有找到图片字段：${JSON.stringify(Object.keys(json || {})).slice(0, 200)}` } };
+        const payload = extractImagePayload(json);
+        return {
+            status: 502,
+            body: {
+                error: payload.ok
+                    ? "生图 API 返回中没有找到图片字段"
+                    : payload.reason,
+            },
+        };
     }
 
     if (extracted.kind === "url") {

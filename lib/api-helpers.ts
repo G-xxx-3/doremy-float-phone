@@ -41,6 +41,35 @@ export function buildChatCompletionsUrl(baseUrl: string): string {
 }
 
 /**
+ * 服务商是否必须经本站 /api/llm-proxy 服务端转发。
+ *
+ * 背景：部分 OpenAI 兼容服务商的 CORS 预检（OPTIONS）响应缺少
+ * `Access-Control-Allow-Origin` 头。按 Fetch 规范，浏览器会在请求真正
+ * 发出之前就判定失败并拦截，于是这些服务商在网页端表现为「连不上」，
+ * 但同一把 Key 在原生客户端或 curl 下完全正常。
+ *
+ * 已实测（2026-12）预检响应缺少该头的服务商：
+ *   - 智谱 open.bigmodel.cn：预检 200 但无 ACAO 头；实际 POST 却带 ACAO。
+ *     说明是服务商预检实现漏了头，属于其服务端缺陷，网页端无法自行绕过。
+ *
+ * DeepSeek / 阿里百炼 / 硅基流动 的预检均正常返回 ACAO 头，浏览器直连可用，
+ * 因此不纳入本名单，避免无谓地让 API Key 经过服务端。
+ *
+ * 注意：命中名单后 API Key 会随请求发往本站服务端再转发到上游，
+ * 仅在用户主动选择的服务商上生效，不影响其它平台。
+ */
+export function providerRequiresServerProxy(config: { provider: string; baseUrl?: string }): boolean {
+    const provider = String(config.provider || "").toLowerCase();
+    const baseUrl = String(config.baseUrl || "").trim();
+    // 用户显式填了自定义地址时，域名才是判断依据（可能走中转）。
+    const host = baseUrl.replace(/^https?:\/\//i, "").split("/")[0].toLowerCase();
+    if (host.endsWith("bigmodel.cn")) return true;
+    if (host.endsWith("opencode.ai")) return true;
+    if (provider === "zhipu") return true;
+    return false;
+}
+
+/**
  * Build request headers for an API config.
  * Handles provider-specific headers (OpenRouter, Anthropic, etc.)
  * and custom proxy/relay sites that use standard Bearer auth.
@@ -160,7 +189,17 @@ export async function simpleLLMCall(
         const bodyTokenEstimate = Math.ceil(bodySize / 3);
         console.log("[simpleLLMCall] Request:", { url: fetchUrl.slice(0, 80), bodySize, bodyTokenEstimate, model: config.defaultModel });
 
-        const res = await fetch(fetchUrl, { method: "POST", headers, body, signal: options?.signal });
+        // 智谱等服务商的 CORS 预检缺少 Access-Control-Allow-Origin，
+        // 浏览器会在请求发出前拦截；这类服务商改走本站服务端代理。
+        const viaServerProxy = providerRequiresServerProxy(config) && !isNativeAnthropicApi(config) && !isNativeGoogleApi(config);
+        const res = viaServerProxy
+            ? await fetch("/api/llm-proxy", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ url: fetchUrl, headers, body }),
+                signal: options?.signal,
+            })
+            : await fetch(fetchUrl, { method: "POST", headers, body, signal: options?.signal });
 
         if (!res.ok) {
             const errText = await res.text().catch(() => "");

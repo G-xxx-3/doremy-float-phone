@@ -6,6 +6,7 @@ import {
     determineBaseUrl,
     isNativeAnthropicApi,
     isNativeGoogleApi,
+    providerRequiresServerProxy,
     stripHallucinatedTimestamps,
 } from "./api-helpers";
 import { resolveEnabledGenerationParameters } from "./generation-parameters";
@@ -264,7 +265,13 @@ export function buildProviderRequest(
     if (providerKind === "gemini") {
         return buildGeminiRequest(config, preset, baseUrl, providerMessages, options);
     }
-    return buildOpenAICompatibleRequest(config, preset, baseUrl, providerMessages, options);
+    const payload = buildOpenAICompatibleRequest(config, preset, baseUrl, providerMessages, options);
+    // 智谱等服务商的 CORS 预检响应缺少 Access-Control-Allow-Origin，
+    // 浏览器会在请求发出前就拦截。此类服务商改由本站 /api/llm-proxy 转发。
+    if (providerRequiresServerProxy(config)) {
+        return { ...payload, serverProxy: true };
+    }
+    return payload;
 }
 
 // 剥离逻辑收敛到 api-helpers（更底层，微信助手运行时也照抄同一份正则）；

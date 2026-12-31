@@ -6,6 +6,7 @@ import { extractTextToolDirectiveText } from "./text-tool-protocol";
 import type { ApiConfig, PresetConfig, RegexConfig } from "./settings-types";
 import { loadCharacters } from "./character-storage";
 import { buildScreenEffectPromptHint } from "./chat-screen-effects";
+import { dedupeGroupRepeatedLines } from "./group-chat-repeat-dedupe";
 import { runChatPluginTransform } from "./chat-plugin-hooks";
 import { buildChatPluginPromptFragments } from "./chat-plugin-storage";
 import {
@@ -209,8 +210,25 @@ export function parseGroupChatResponse(
     return results;
 }
 
-function stripToolTags(text: string): string {
-    return text
+/**
+ * 解析群聊输出并剔除不同角色之间的复读句。
+ *
+ * 线上群聊用一次 LLM 调用产出所有角色的发言，模型偶尔会把同一段台词
+ * （“谁让你昨晚睡得那么死。”）原样写给每个角色，界面就出现多个角色
+ * 一字不差地重复。这里在解析后统一去重，保证每个角色都有自己独立的表达。
+ *
+ * 前端流式预览与最终落库都要走这条路径，否则预览里能看到复读、
+ * 落库后却没了（或反过来），两者必须一致。
+ */
+export function parseGroupChatResponseDeduplicated(
+    text: string,
+    nameToId: Map<string, string>,
+): { characterId: string; characterName: string; responseText: string }[] {
+    const parsed = parseGroupChatResponse(text, nameToId);
+    return dedupeGroupRepeatedLines(parsed);
+}
+
+function stripToolTags(text: string): string {    return text
         .replace(/\[[^\]]*?(?:获取指令|获取工具)[:：][^\]]*\]/g, "")
         .replace(/\[[^\]]*?(?:执行动作|工具调用)[:：][^\]]*?[（(][\s\S]*?[)）]\]/g, "")
         .replace(/\n{3,}/g, "\n\n")
@@ -504,6 +522,8 @@ async function buildGroupChatPromptMessages(
         "禁止小说式动作、神态、心理、环境、镜头、旁白和舞台指示；不要用括号、星号或第三人称叙述描写角色正在做什么。",
         "角色之间可以互相接话、打断、调侃、反驳和追问；不要机械轮流发言，不相关的角色可以不说话。",
         "允许同一角色连续发送几条短消息；不要每个人都重复回答用户，不要自顾自推进无关剧情。",
+        "每个角色必须说出只属于他自己的话：不要把同一句话或同一段话写给两个及以上角色（会变成复读机）；想接别人的话时，用自己的话重新说一遍，不要原样照抄。",
+        "不同角色之间不要给出完全相同的句子——即使内容上都在回应同一个话题，也要各自用自己的语气和说法。",
         "严格保留系统要求的角色名输出标记及必要的工具/富媒体指令。",
     ].join("\n") });
     if (promptProfile?.output === "plain_text") {
@@ -911,7 +931,7 @@ export async function generateGroupChatCompletion(
         // Push text to UI immediately before tool execution (parse per-character for proper avatar/name)
         if (callbacks?.onTextPart) {
             throwIfAborted(options?.signal);
-            const intermediateResults = parseGroupChatResponse(filteredOutput, nameToId);
+            const intermediateResults = parseGroupChatResponseDeduplicated(filteredOutput, nameToId);
             const responseRoundId = createResponseRoundId();
             const editableResponseText = buildEditableGroupRoundText(intermediateResults);
             for (const r of intermediateResults) {
@@ -1074,7 +1094,7 @@ export async function generateGroupChatCompletion(
 
     // Parse final output into per-character results
     throwIfAborted(options?.signal);
-    const parsed = parseGroupChatResponse(finalRawOutput, nameToId);
+    const parsed = parseGroupChatResponseDeduplicated(finalRawOutput, nameToId);
 
     const finalResults: typeof parsed = [];
     for (const r of parsed) {

@@ -17,6 +17,8 @@ on:
       - "scripts/test-native-tool-name-resolution.mjs"
       - "lib/turn-coordinator.ts"
       - "lib/short-term-assembler.ts"
+      - "lib/group-chat-repeat-dedupe.ts"
+      - "scripts/test-group-repeat-dedupe.mjs"
       - "lib/memo-archive-storage.ts"
       - "components/memo-archive-app.tsx"
       - "components/memo-archive-app.module.css"
@@ -78,6 +80,8 @@ jobs:
         run: npm run test:memo
       - name: Native tool name resolution tests
         run: npm run test:tool-names
+      - name: Group chat repeat dedupe tests
+        run: npm run test:group-dedupe
       - name: Life regression tests
         run: npm run test:life
       - name: Production build

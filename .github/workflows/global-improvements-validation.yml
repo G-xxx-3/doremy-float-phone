@@ -86,6 +86,16 @@ on:
       - "scripts/build-personal-push-dist.mjs"
       - "scripts/build-weixin-assistant-dist.mjs"
       - "scripts/test-life-*.mjs"
+      - "scripts/test-group-repeat-dedupe.mjs"
+      - "scripts/test-image-generation-resilience.mjs"
+      - "scripts/test-llm-proxy.mjs"
+      - "lib/group-chat-repeat-dedupe.ts"
+      - "lib/image-generation-resilience.ts"
+      - "lib/llm-proxy-core.ts"
+      - "lib/api-helpers.ts"
+      - "lib/llm-provider-adapter.ts"
+      - "lib/llm-http.ts"
+      - "app/api/llm-proxy/**"
       - "supabase/functions/**"
       - "public/ai-phone-push/**"
       - "public/weixin-local-assistant/**"
@@ -122,6 +132,12 @@ jobs:
         run: npm run check:weixin
       - name: Check personal push source and deployment artifacts
         run: npm run check:push
+      - name: Group chat repeat dedupe tests
+        run: npm run test:group-dedupe
+      - name: Image generation resilience tests
+        run: npm run test:image-resilience
+      - name: LLM server proxy tests
+        run: npm run test:llm-proxy
       - name: Life schedule regression tests (UTC)
         run: TZ=UTC npm run test:life
       - name: Life schedule regression tests (daylight-saving timezone)

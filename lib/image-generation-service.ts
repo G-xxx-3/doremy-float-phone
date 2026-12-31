@@ -1,3 +1,4 @@
+import { ImageGenerationError, describeImageApiError, extractImagePayload, requestImageWithRetry } from "./image-generation-resilience";
 import type { ImageGenerationSettings, NovelAiPreset } from "./settings-types";
 import { loadBindingConfig, loadImageGenerationSettings, resolveBinding, DEFAULT_NOVELAI_PRESET } from "./settings-storage";
 import { applyImageGenerationBinding } from "./image-generation-binding";
@@ -322,7 +323,7 @@ async function parseImageGenerationResponse(res: Response, signal?: AbortSignal)
   const contentType = (res.headers.get("content-type") || "").toLowerCase();
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    throw new Error(`生图 API 错误 ${res.status}: ${text.slice(0, 600)}`);
+    throw new Error(describeImageApiError(res.status, text));
   }
 
   if (contentType.startsWith("image/")) {
@@ -333,11 +334,19 @@ async function parseImageGenerationResponse(res: Response, signal?: AbortSignal)
     return { b64: cleaned.b64, mimeType: cleaned.mimeType || contentType };
   }
 
-  const json = await res.json();
+  let json: unknown;
+  try {
+    json = await res.json();
+  } catch {
+    const raw = await res.text().catch(() => "");
+    throw new Error(`生图 API 返回的不是合法 JSON${raw ? `：${raw.slice(0, 200)}` : ""}`);
+  }
   throwIfAborted(signal);
   const extracted = extractFromObject(json);
   if (!extracted) {
-    throw new Error(`生图 API 返回中没有找到图片字段：${JSON.stringify(Object.keys(json || {})).slice(0, 200)}`);
+    // 用统一的解析器给出更具体的原因（空结果 / 结构不认识 / 字段缺失）。
+    const payload = extractImagePayload(json);
+    throw new Error(payload.ok ? "生图 API 返回中没有找到图片字段" : payload.reason);
   }
 
   if (extracted.kind === "url") {
@@ -455,23 +464,31 @@ async function generateImageDirect(params: {
 
   // 总超时 360s,外部 signal 联动;防止上游悬挂导致界面永久转圈。
   // 部分中转的按次生图（如 gpt-image 系）单张实测 3~5 分钟,180s 会在完成前掐断(钱照扣图丢失)。
-  const controller = new AbortController();
-  const onOuterAbort = () => controller.abort();
-  if (signal) signal.addEventListener("abort", onOuterAbort, { once: true });
-  const totalTimer = setTimeout(() => controller.abort(), 360_000);
+  // 内部走带重试的执行器：网络抖动 / 429 / 5xx 会自动重试（指数退避），
+  // 4xx 参数与鉴权错误则立即失败并给出可读原因。
   try {
-    return await parseImageGenerationResponse(await fetch(url, { method: "POST", headers, body, signal: controller.signal }), signal);
+    const res = await requestImageWithRetry(
+      () => fetch(url, { method: "POST", headers, body }),
+      {
+        maxAttempts: 3,
+        timeoutMs: 360_000,
+        baseDelayMs: 1500,
+        signal,
+      },
+    );
+    return await parseImageGenerationResponse(res, signal);
   } catch (error) {
-    if (controller.signal.aborted && !signal?.aborted) {
-      throw new Error(proxyBaseUrl ? "生图代理超时（360 秒未返回）" : "生图请求超时（360 秒未返回）");
+    if (signal?.aborted) {
+      // 用户主动取消：原样抛出，由界面识别为「已取消」而非「失败」
+      throw error;
+    }
+    if (error instanceof ImageGenerationError) {
+      throw new Error(error.message);
     }
     if (error instanceof TypeError) {
       throw new Error(proxyBaseUrl ? "生图代理连接失败" : "浏览器直连失败：该 API 可能未允许跨域请求。");
     }
     throw error;
-  } finally {
-    clearTimeout(totalTimer);
-    if (signal) signal.removeEventListener("abort", onOuterAbort);
   }
 }
 
