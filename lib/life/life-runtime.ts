@@ -1,3 +1,4 @@
+import { lifeInvitationCharacterIds } from "./life-types";
 import type { LifeActorClock, LifeActorState, LifeEvent, LifeInvitation, LifeLocation, LifeOwnerType, LifeScheduleSlot, LifeSceneParticipant, LifeSceneState, VirtualLifeState } from "./life-types";
 import { findLifeSceneForLocation, mergeLifeSceneParticipants } from "./life-engine";
 
@@ -1448,8 +1449,37 @@ export function confirmLifeInvitation(state: VirtualLifeState, invitationId: str
     ? Math.max(15, Math.min(rawDuration, 24 * 60))
     : 60;
   const endsAt = new Date(startAt.getTime() + durationMinutes * 60_000).toISOString();
-  const now = new Date().toISOString(), eventId = makeId("event");
-  const event: LifeEvent = { id:eventId, kind:"invitation", status:"confirmed", startsAt:invitation.proposedAt, endsAt, locationId:invitation.locationId, locationName:invitation.locationName, participantIds:["player",invitation.characterId], title:invitation.activity, details:invitation.kind === "follow-request" ? "follow-player" : "confirmed-appointment", createdAt:now, updatedAt:now };
-  const next = { ...invitation, status:"confirmed" as const, confirmedAt:now, updatedAt:now, eventId };
-  return { ...state, invitations:state.invitations.map(item=>item.id===invitationId?next:item), events:[event,...state.events] };
+  const now = new Date().toISOString();
+  // 多人邀约：同批次（batchId）的所有角色都确认后，才生成一次多人共同经历。
+  // 否则每确认一个角色就建一次事件，共同经历会重复出现。
+  const batchId = invitation.batchId;
+  const batchSiblings = batchId
+    ? state.invitations.filter(item => item.batchId === batchId)
+    : [invitation];
+  const allConfirmed = batchSiblings.every(item => item.status === "confirmed" || item.id === invitationId);
+  const invitedCharacterIds = lifeInvitationCharacterIds(invitation);
+  // 同批次里每位角色各持一条邀约记录，事件参与者要取整批已确认的角色。
+  const batchCharacterIds = batchId
+    ? [...new Set(batchSiblings.flatMap(item => lifeInvitationCharacterIds(item)))]
+    : invitedCharacterIds;
+
+  const next: LifeInvitation = { ...invitation, status:"confirmed" as const, confirmedAt:now, updatedAt:now };
+  if (!allConfirmed) {
+    // 还没到齐：先只更新这一条邀约的状态，等最后一位确认时再建事件。
+    return { ...state, invitations: state.invitations.map(item => item.id === invitationId ? next : item) };
+  }
+
+  const eventId = makeId("event");
+  const event: LifeEvent = { id:eventId, kind:"invitation", status:"confirmed", startsAt:invitation.proposedAt, endsAt, locationId:invitation.locationId, locationName:invitation.locationName, participantIds:["player", ...batchCharacterIds], title:invitation.activity, details:invitation.kind === "follow-request" ? "follow-player" : "confirmed-appointment", createdAt:now, updatedAt:now };
+  // 同批次的其它邀约也一并指向同一个事件。
+  const batchEventIds = new Map(batchSiblings.map(item => [item.id, eventId]));
+  return {
+    ...state,
+    invitations: state.invitations.map(item => {
+      const sharedEventId = batchEventIds.get(item.id);
+      if (!sharedEventId) return item;
+      return { ...item, status:"confirmed" as const, confirmedAt: item.confirmedAt ?? now, updatedAt: now, eventId: sharedEventId };
+    }),
+    events:[event,...state.events]
+  };
 }

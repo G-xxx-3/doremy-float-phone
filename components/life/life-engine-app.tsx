@@ -30,6 +30,7 @@ import {
   type LifeScheduleSlot,
   type VirtualLifeState,
 } from "@/lib/life/life-types";
+import { lifeInvitationCharacterIds } from "@/lib/life/life-types";
 import { applyCharacterLifeScheduleChange, confirmLifeInvitation, generateWeeklyLifePlan, getActorClock, getCurrentActorSchedule, insertManualLifeScheduleSlot, moveCharacterBySchedule, overlayScheduleSlotsOverFreeTime, syncScheduleLocationsToLibrary, makeLifeInvitation, placeAppointmentInActorSchedule, resolveActorLifeNow, settleActorTimelineToNow, synchronizeCharacterHomeSchedule, upsertActorState, upsertLifeScene } from "@/lib/life/life-runtime";
 import { appendLifeTimelineEntry, loadVirtualLifeState, saveVirtualLifeState } from "@/lib/life/life-storage";
 import { buildLifeScenePromptContext } from "@/lib/life/life-scene-prompt";
@@ -447,7 +448,8 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
   const proactiveNextAtRef = useRef<Record<string, number>>({});
   const proactiveBusyRef = useRef(false);
   const proactiveLastSpeakerRef = useRef<Record<string, string>>({});
-  const [inviteCharacterId, setInviteCharacterId] = useState("");
+  const [inviteCharacterIds, setInviteCharacterIds] = useState<string[]>([]);
+  const [inviteCharacterSearch, setInviteCharacterSearch] = useState("");
   const [inviteLocationId, setInviteLocationId] = useState("cafe");
   const [inviteActivity, setInviteActivity] = useState("一起喝杯咖啡");
   const [inviteReason, setInviteReason] = useState("");
@@ -3318,106 +3320,127 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
 
   const addInvitation = async (event: FormEvent) => {
     event.preventDefault();
-    if (!inviteCharacterId || !inviteAt || !inviteActivity.trim() || busy) return;
-    const character = characters.find(item => item.id === inviteCharacterId);
+    const invitedIds = [...new Set(inviteCharacterIds)].filter(Boolean);
+    if (!invitedIds.length || !inviteAt || !inviteActivity.trim() || busy) return;
+    const invitedCharacters = characters.filter(item => invitedIds.includes(item.id));
+    const character = invitedCharacters[0];
     const location = stateRef.current.locations.find(item => item.id === inviteLocationId);
     if (!character) return;
     const proposedAt = new Date(inviteAt);
     const base = stateRef.current;
     const playerNow = resolveActorLifeNow(getActorClock(base, "player", PLAYER_ID));
-    const characterNow = resolveActorLifeNow(getActorClock(base, "character", character.id));
-    if (!Number.isFinite(proposedAt.getTime()) || proposedAt <= playerNow || proposedAt <= characterNow) {
-      setNotice("邀约时间必须晚于你和角色各自的当前时间。");
+    // 多人邀约：时间必须晚于每位被邀请角色各自的当前时间。
+    const characterNows = invitedCharacters.map(item => resolveActorLifeNow(getActorClock(base, "character", item.id)));
+    if (!Number.isFinite(proposedAt.getTime()) || proposedAt <= playerNow || characterNows.some(now => proposedAt <= now)) {
+      setNotice("邀约时间必须晚于你和每位角色的当前时间。");
       return;
     }
     const contacts = loadChatContacts();
     const sessions = loadChatSessions();
-    const contact = contacts.find(item => item.characterId === character.id);
-    const session = sessions.find(item => item.contactId === contact?.id && !item.isGroup) ?? createLifeChatSession(character.id, character.name);
-    let next = makeLifeInvitation(base, {
-      proposedBy: "player",
-      characterId: character.id, playerId: PLAYER_ID, proposedAt: proposedAt.toISOString(),
-      locationId: location?.id, locationName: location?.name, activity: inviteActivity.trim(), reason: inviteReason.trim() || undefined,
-      kind: "appointment", durationMinutes: 60,
-    });
-    const invitation = next.invitations[0];
-    next = appendLifeTimelineEntry(next, { category: "schedule", title: "你向" + character.name + "发起邀约", details: inviteActivity.trim() + " · " + proposedAt.toLocaleString("zh-CN") + (location?.name ? " · " + location.name : ""), actorId: PLAYER_ID, actorName: playerName, locationName: location?.name, sourceId: invitation.id });
-    commit(next);
-    setBusy(true);
-    setNotice(`已向${character.name}发出邀约，正在根据 TA 的人设和当前日程等待回应……`);
-    try {
-      const previous = loadChatMessages(session.id, 12).filter(message => message.status !== "failed" && !message.isRetracted);
-      const roleAgenda = base.schedules
-        .filter(slot => slot.ownerType === "character" && slot.ownerId === character.id && new Date(slot.endAt).getTime() >= characterNow.getTime() - 60 * 60_000)
-        .sort((a, b) => a.startAt.localeCompare(b.startAt))
-        .slice(0, 12);
-      const existingInvitations = base.invitations
-        .filter(item => item.characterId === character.id)
-        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-        .slice(0, 8);
-      const relationshipMemories = base.memories
-        .filter(memory => memory.participants.includes(character.id) && memory.participants.includes(PLAYER_ID))
-        .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt))
-        .slice(0, 8)
-        .reverse();
-      const recentLifeEvents = base.timeline
-        .filter(entry => entry.actorId === character.id || entry.actorId === PLAYER_ID)
-        .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt))
-        .slice(0, 8)
-        .reverse();
-      const prompt: ChatMessage = {
-        id: id("life-invitation-response"), sessionId: session.id, role: "user", status: "sent", createdAt: new Date().toISOString(),
-        content: [
-          "【生活 APP 邀约确认】",
-          `玩家向你发出邀约：${inviteActivity.trim()}`,
-          `时间：${proposedAt.toLocaleString("zh-CN")}`,
-          `地点：${location?.name ?? "地点待定"}`,
-          `邀约理由：${inviteReason.trim() || "未填写"}`,
-          `你当前的现实时间：${characterNow.toLocaleString("zh-CN")}`,
-          "【你自己的当前与近期日程】",
-          ...(roleAgenda.length ? roleAgenda.map(slot => `- ${new Date(slot.startAt).toLocaleString("zh-CN")}–${new Date(slot.endAt).toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit",hour12:false})}：${slot.title}；地点：${slot.plannedLocationName || "未确定"}；来源：${slot.source}${slot.source === "manual" ? "（优先尊重玩家手动安排）" : ""}`) : ["- 暂无已有日程记录，不要凭空补充固定承诺。"]),
-          "【你和玩家已经形成的共同记忆】",
-          ...(relationshipMemories.length ? relationshipMemories.map(memory => `- ${memory.fact}`) : ["- 没有可用的共同记忆，勿假定亲密程度或承诺。"]),
-          "【近期邀约与承诺】",
-          ...(existingInvitations.length ? existingInvitations.map(item => `- ${item.status}；${item.proposedBy === "player" ? "玩家发起" : "角色发起"}；${item.activity}；${new Date(item.proposedAt).toLocaleString("zh-CN")}；地点：${item.locationName || "未确定"}；理由：${item.reason || "无"}；回应：${item.responseReason || "无"}`) : ["- 没有既有邀约。"]),
-          "【近期生活记录】",
-          ...recentLifeEvents.map(entry => `- ${new Date(entry.occurredAt).toLocaleString("zh-CN")}；${entry.actorName || "参与者"}；${entry.title}${entry.details ? "；" + entry.details : ""}`),
-          "请据此决定是否接受这次邀约。",
-        ].join("\n"),
-      };
-      const inviteHistory = loadChatMessages(session.id).filter(message => message.status !== "failed" && !message.isRetracted);
-      const result = await generateOfflineChatCompletion(session, [...inviteHistory, prompt], { appId: "life", appTags: lifeAppTags("invite"), includeDirectChatEntries: false });
-      const tag = result.content.match(/<life_invitation_response\b([^>]*)\/?\s*>/i);
-      const attribute = (source: string, name: string) => source.match(new RegExp(name + "\\s*=\\s*[\"']([^\"']*)[\"']", "i"))?.[1]?.trim() ?? "";
-      const decision = attribute(tag?.[1] ?? "", "decision").toLowerCase();
-      const reason = attribute(tag?.[1] ?? "", "reason").replace(/&quot;/g, "\"").replace(/&amp;/g, "&").slice(0, 240);
-      const current = stateRef.current;
-      if (decision === "accept") {
-        const resolution = resolveInvitationConfirmation(current, invitation.id);
-        if (resolution.ok) {
-          const confirmedState = { ...resolution.state, invitations: resolution.state.invitations.map(item => item.id === invitation.id ? { ...item, responseReason: reason || "角色接受了邀约。" } : item) };
-          const logged = appendLifeTimelineEntry(confirmedState, { category: "schedule", title: character.name + "接受了你的邀约", details: invitation.activity + (reason ? " · " + reason : ""), actorId: character.id, actorName: character.name, locationName: invitation.locationName, sourceId: invitation.id });
-          commit(logged);
-          setNotice(`${character.name}答应了这次邀约。${reason ? " TA 的回应：" + reason : ""}`);
-        } else {
-          commit({ ...current, invitations: current.invitations.map(item => item.id === invitation.id ? { ...item, status: "declined" as const, responseReason: resolution.notice, updatedAt: new Date().toISOString() } : item) });
-          setNotice(`${character.name}愿意赴约，但排期未能成立：${resolution.notice}`);
-        }
-      } else {
-        const declineReason = reason || (decision === "decline" ? "角色决定这次不赴约。" : "角色没有明确答应这次邀约，因此没有替 TA 自动确认。");
-        let declinedState = { ...current, invitations: current.invitations.map(item => item.id === invitation.id ? { ...item, status: "declined" as const, responseReason: declineReason, updatedAt: new Date().toISOString() } : item) };
-        declinedState = appendLifeTimelineEntry(declinedState, { category: "schedule", title: character.name + "拒绝了你的邀约", details: invitation.activity + " · " + declineReason, actorId: character.id, actorName: character.name, locationName: invitation.locationName, sourceId: invitation.id });
-        commit(declinedState);
-        setNotice(`${character.name}没有接受这次邀约。${declineReason}`);
-      }
-    } catch (error) {
-      const current = stateRef.current;
-      commit({ ...current, invitations: current.invitations.map(item => item.id === invitation.id ? { ...item, status: "declined" as const, responseReason: "暂时无法取得角色回应，请稍后重新发起邀约。", updatedAt: new Date().toISOString() } : item) });
-      setNotice(error instanceof Error ? `邀约已发出，但角色回应失败：${error.message}` : "邀约已发出，但角色回应失败。");
-    } finally {
-      setBusy(false);
+    // 多人邀约：每位被邀请角色各自持有一条独立邀约记录，
+    // 这样谁接受、谁拒绝互不影响；全部接受后才生成一次多人共同经历。
+    let next = base;
+    // 同一次多人邀约共享一个批次号：等所有角色都接受后只生成一次共同经历。
+    const inviteBatchId = id("invite-batch");
+    for (const inviteTarget of invitedCharacters) {
+      next = makeLifeInvitation(next, {
+        proposedBy: "player",
+        characterId: inviteTarget.id,
+        characterIds: invitedCharacters.map(item => item.id),
+        batchId: inviteBatchId,
+        playerId: PLAYER_ID, proposedAt: proposedAt.toISOString(),
+        locationId: location?.id, locationName: location?.name, activity: inviteActivity.trim(), reason: inviteReason.trim() || undefined,
+        kind: "appointment", durationMinutes: 60,
+      });
     }
-  };
+    const invitation = next.invitations.find(item => item.characterId === character.id) ?? next.invitations[0];
+    next = appendLifeTimelineEntry(next, { category: "schedule", title: "你向" + invitedCharacters.map(item => item.name).join("、") + "发起邀约", details: inviteActivity.trim() + " · " + proposedAt.toLocaleString("zh-CN") + (location?.name ? " · " + location.name : ""), actorId: PLAYER_ID, actorName: playerName, locationName: location?.name, sourceId: invitation.id });
+    commit(next);
+        // 多人邀约：每位被邀请角色都要独立收到邀约并各自决定是否赴约。
+    for (const inviteTarget of invitedCharacters) {
+      const targetContact = contacts.find(item => item.characterId === inviteTarget.id);
+      const targetSession = sessions.find(item => item.contactId === targetContact?.id && !item.isGroup)
+        ?? createLifeChatSession(inviteTarget.id, inviteTarget.name);
+      // 每位角色对应自己的邀约记录，避免回应时更新到别人的邀约上。
+      const targetInvitation = next.invitations.find(item => item.characterId === inviteTarget.id) ?? next.invitations[0];
+  setBusy(true);
+      setNotice(`已向${inviteTarget.name}发出邀约，正在根据 TA 的人设和当前日程等待回应……`);
+      try {
+        const previous = loadChatMessages(targetSession.id, 12).filter(message => message.status !== "failed" && !message.isRetracted);
+        // 多人邀约时，把每位被邀请角色的近期日程都带给角色参考。
+        const roleAgenda = base.schedules
+          .filter(slot => slot.ownerType === "character" && invitedCharacters.some(item => item.id === slot.ownerId) && new Date(slot.endAt).getTime() >= characterNows[0].getTime() - 60 * 60_000)
+          .sort((a, b) => a.startAt.localeCompare(b.startAt))
+          .slice(0, 12);
+        const existingInvitations = base.invitations
+          .filter(item => item.characterId === inviteTarget.id)
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+          .slice(0, 8);
+        const relationshipMemories = base.memories
+          .filter(memory => memory.participants.includes(inviteTarget.id) && memory.participants.includes(PLAYER_ID))
+          .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt))
+          .slice(0, 8)
+          .reverse();
+        const recentLifeEvents = base.timeline
+          .filter(entry => entry.actorId === inviteTarget.id || entry.actorId === PLAYER_ID)
+          .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt))
+          .slice(0, 8)
+          .reverse();
+        const prompt: ChatMessage = {
+          id: id("life-invitation-response"), sessionId: targetSession.id, role: "user", status: "sent", createdAt: new Date().toISOString(),
+          content: [
+            "【生活 APP 邀约确认】",
+            `玩家向你发出邀约：${inviteActivity.trim()}`,
+            `时间：${proposedAt.toLocaleString("zh-CN")}`,
+            `地点：${location?.name ?? "地点待定"}`,
+            `邀约理由：${inviteReason.trim() || "未填写"}`,
+            `你当前的现实时间：${characterNows[0].toLocaleString("zh-CN")}`,
+            "【你自己的当前与近期日程】",
+            ...(roleAgenda.length ? roleAgenda.map(slot => `- ${new Date(slot.startAt).toLocaleString("zh-CN")}–${new Date(slot.endAt).toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit",hour12:false})}：${slot.title}；地点：${slot.plannedLocationName || "未确定"}；来源：${slot.source}${slot.source === "manual" ? "（优先尊重玩家手动安排）" : ""}`) : ["- 暂无已有日程记录，不要凭空补充固定承诺。"]),
+            "【你和玩家已经形成的共同记忆】",
+            ...(relationshipMemories.length ? relationshipMemories.map(memory => `- ${memory.fact}`) : ["- 没有可用的共同记忆，勿假定亲密程度或承诺。"]),
+            "【近期邀约与承诺】",
+            ...(existingInvitations.length ? existingInvitations.map(item => `- ${item.status}；${item.proposedBy === "player" ? "玩家发起" : "角色发起"}；${item.activity}；${new Date(item.proposedAt).toLocaleString("zh-CN")}；地点：${item.locationName || "未确定"}；理由：${item.reason || "无"}；回应：${item.responseReason || "无"}`) : ["- 没有既有邀约。"]),
+            "【近期生活记录】",
+            ...recentLifeEvents.map(entry => `- ${new Date(entry.occurredAt).toLocaleString("zh-CN")}；${entry.actorName || "参与者"}；${entry.title}${entry.details ? "；" + entry.details : ""}`),
+            "请据此决定是否接受这次邀约。",
+          ].join("\n"),
+        };
+        const inviteHistory = loadChatMessages(targetSession.id).filter(message => message.status !== "failed" && !message.isRetracted);
+        const result = await generateOfflineChatCompletion(targetSession, [...inviteHistory, prompt], { appId: "life", appTags: lifeAppTags("invite"), includeDirectChatEntries: false });
+        const tag = result.content.match(/<life_invitation_response\b([^>]*)\/?\s*>/i);
+        const attribute = (source: string, name: string) => source.match(new RegExp(name + "\\s*=\\s*[\"']([^\"']*)[\"']", "i"))?.[1]?.trim() ?? "";
+        const decision = attribute(tag?.[1] ?? "", "decision").toLowerCase();
+        const reason = attribute(tag?.[1] ?? "", "reason").replace(/&quot;/g, "\"").replace(/&amp;/g, "&").slice(0, 240);
+        const current = stateRef.current;
+        if (decision === "accept") {
+          const resolution = resolveInvitationConfirmation(current, targetInvitation.id);
+          if (resolution.ok) {
+            const confirmedState = { ...resolution.state, invitations: resolution.state.invitations.map(item => item.id === targetInvitation.id ? { ...item, responseReason: reason || "角色接受了邀约。" } : item) };
+            const logged = appendLifeTimelineEntry(confirmedState, { category: "schedule", title: inviteTarget.name + "接受了你的邀约", details: targetInvitation.activity + (reason ? " · " + reason : ""), actorId: inviteTarget.id, actorName: inviteTarget.name, locationName: targetInvitation.locationName, sourceId: targetInvitation.id });
+            commit(logged);
+            setNotice(`${inviteTarget.name}答应了这次邀约。${reason ? " TA 的回应：" + reason : ""}`);
+          } else {
+            commit({ ...current, invitations: current.invitations.map(item => item.id === targetInvitation.id ? { ...item, status: "declined" as const, responseReason: resolution.notice, updatedAt: new Date().toISOString() } : item) });
+            setNotice(`${inviteTarget.name}愿意赴约，但排期未能成立：${resolution.notice}`);
+          }
+        } else {
+          const declineReason = reason || (decision === "decline" ? "角色决定这次不赴约。" : "角色没有明确答应这次邀约，因此没有替 TA 自动确认。");
+          let declinedState = { ...current, invitations: current.invitations.map(item => item.id === targetInvitation.id ? { ...item, status: "declined" as const, responseReason: declineReason, updatedAt: new Date().toISOString() } : item) };
+          declinedState = appendLifeTimelineEntry(declinedState, { category: "schedule", title: inviteTarget.name + "拒绝了你的邀约", details: targetInvitation.activity + " · " + declineReason, actorId: inviteTarget.id, actorName: inviteTarget.name, locationName: targetInvitation.locationName, sourceId: targetInvitation.id });
+          commit(declinedState);
+          setNotice(`${inviteTarget.name}没有接受这次邀约。${declineReason}`);
+        }
+      } catch (error) {
+        const current = stateRef.current;
+        commit({ ...current, invitations: current.invitations.map(item => item.id === targetInvitation.id ? { ...item, status: "declined" as const, responseReason: "暂时无法取得角色回应，请稍后重新发起邀约。", updatedAt: new Date().toISOString() } : item) });
+        setNotice(error instanceof Error ? `邀约已发出，但角色回应失败：${error.message}` : "邀约已发出，但角色回应失败。");
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    }
 
   const resolveInvitationConfirmation = (base: VirtualLifeState, inviteId: string): { ok: boolean; state: VirtualLifeState; notice: string } => {
     const invite = base.invitations.find(item => item.id === inviteId && item.status === "proposed");
@@ -3623,7 +3646,7 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
   const reuseInvitation = (inviteId: string) => {
     const invite = stateRef.current.invitations.find(item => item.id === inviteId);
     if (!invite) return;
-    setInviteCharacterId(invite.characterId);
+    setInviteCharacterIds(lifeInvitationCharacterIds(invite));
     setInviteActivity(invite.activity);
     setInviteReason(invite.reason ?? "");
     setInviteLocationId(invite.locationId ?? stateRef.current.locations.find(location => location.name === invite.locationName)?.id ?? "cafe");
@@ -4882,10 +4905,10 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
 
       {tab === "invitations" && <div className="grid gap-4 lg:grid-cols-[.85fr_1.15fr]">
         <section className="rounded-3xl border border-white/80 bg-white/70 p-4 shadow-sm sm:p-6"><SectionTitle title="创建邀约" />
-          <form onSubmit={addInvitation} className="space-y-3"><label className="block text-sm">邀请谁<select value={inviteCharacterId} onChange={e=>setInviteCharacterId(e.target.value)} className="mt-1.5 w-full rounded-xl border border-stone-200 bg-white px-3 py-2.5"><option value="">选择角色</option>{characters.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></label><label className="block text-sm">事件 / 活动<input value={inviteActivity} onChange={e=>setInviteActivity(e.target.value)} className="mt-1.5 w-full rounded-xl border border-stone-200 bg-white px-3 py-2.5"/></label><label className="block text-sm">邀约理由<textarea value={inviteReason} onChange={e=>setInviteReason(e.target.value)} placeholder="例如：最近想和你聊聊，或者想把这件有趣的事分享给你" rows={2} className="mt-1.5 w-full rounded-xl border border-stone-200 bg-white px-3 py-2.5"/></label><label className="block text-sm">时间<input type="datetime-local" value={inviteAt} onChange={e=>{setInviteAtEdited(true);setInviteAt(e.target.value)}} className="mt-1.5 w-full rounded-xl border border-stone-200 bg-white px-3 py-2.5"/><span className="mt-1 block text-[11px] text-stone-500">默认按你的现实时间预填；系统会根据现实时间和双方现有日程检查是否来得及赴约。</span></label><label className="block text-sm">地点<select value={inviteLocationId} onChange={e=>setInviteLocationId(e.target.value)} className="mt-1.5 w-full rounded-xl border border-stone-200 bg-white px-3 py-2.5">{visibleLocations.map(loc=><option key={loc.id} value={loc.id}>{loc.name}</option>)}</select></label><button disabled={busy} className="w-full rounded-2xl bg-[var(--life-accent)] px-4 py-3 text-sm font-medium text-white disabled:opacity-50">{busy?"等待角色回应…":"发出邀约"}</button></form>
+          <form onSubmit={addInvitation} className="space-y-3"><div className="block text-sm"><span className="inline-flex items-center gap-2">邀请谁（可多选）<span className="rounded-full bg-stone-100 px-2 py-0.5 text-[11px] text-stone-600">已选 {inviteCharacterIds.length} / {Math.min(6, characters.length)}</span></span><input value={inviteCharacterSearch} onChange={e=>setInviteCharacterSearch(e.target.value)} placeholder="搜索角色" className="mt-1.5 w-full rounded-xl border border-stone-200 bg-white px-3 py-2.5 text-sm"/><div className="mt-1.5 flex flex-wrap gap-1.5">{characters.filter(c=>!inviteCharacterSearch.trim()||c.name.toLocaleLowerCase().includes(inviteCharacterSearch.trim().toLocaleLowerCase())).map(c=>{const on=inviteCharacterIds.includes(c.id);const full=inviteCharacterIds.length>=Math.min(6,characters.length);return <button type="button" key={c.id} disabled={!on&&full} onClick={()=>setInviteCharacterIds(old=>on?old.filter(id=>id!==c.id):[...old,c.id].slice(0,6))} aria-pressed={on} className={"rounded-full border px-3 py-1.5 text-xs transition "+(on?"border-[var(--life-accent)] bg-[var(--life-accent)] text-white":"border-stone-200 bg-white text-stone-600 hover:bg-stone-50")+(!on&&full?" opacity-40":"")}>{c.name}</button>;})}</div><div className="mt-1.5 flex gap-2 text-[11px] text-stone-500"><button type="button" onClick={()=>setInviteCharacterIds(characters.slice(0,6).map(c=>c.id))} className="underline">全选</button><button type="button" onClick={()=>setInviteCharacterIds([])} className="underline">清空</button><span>最多 6 名</span></div></div><label className="block text-sm">事件 / 活动<input value={inviteActivity} onChange={e=>setInviteActivity(e.target.value)} className="mt-1.5 w-full rounded-xl border border-stone-200 bg-white px-3 py-2.5"/></label><label className="block text-sm">邀约理由<textarea value={inviteReason} onChange={e=>setInviteReason(e.target.value)} placeholder="例如：最近想和你聊聊，或者想把这件有趣的事分享给你" rows={2} className="mt-1.5 w-full rounded-xl border border-stone-200 bg-white px-3 py-2.5"/></label><label className="block text-sm">时间<input type="datetime-local" value={inviteAt} onChange={e=>{setInviteAtEdited(true);setInviteAt(e.target.value)}} className="mt-1.5 w-full rounded-xl border border-stone-200 bg-white px-3 py-2.5"/><span className="mt-1 block text-[11px] text-stone-500">默认按你的现实时间预填；系统会根据现实时间和双方现有日程检查是否来得及赴约。</span></label><label className="block text-sm">地点<select value={inviteLocationId} onChange={e=>setInviteLocationId(e.target.value)} className="mt-1.5 w-full rounded-xl border border-stone-200 bg-white px-3 py-2.5">{visibleLocations.map(loc=><option key={loc.id} value={loc.id}>{loc.name}</option>)}</select></label><button disabled={busy} className="w-full rounded-2xl bg-[var(--life-accent)] px-4 py-3 text-sm font-medium text-white disabled:opacity-50">{busy?"等待角色回应…":"发出邀约"}</button></form>
         </section>
         <section className="rounded-3xl border border-white/80 bg-white/70 p-4 shadow-sm sm:p-6"><SectionTitle title="邀约记录" />
-          {state.invitations.length===0?<p className="rounded-2xl bg-white/60 p-4 text-sm text-stone-400">这里会保存待确认、已确认和已取消的邀约。</p>:<div className="space-y-3">{state.invitations.map(invite=>{const char=characters.find(c=>c.id===invite.characterId);const editable=invite.status==="proposed"||invite.status==="confirmed";const editing=editingInvitationId===invite.id;return <div key={invite.id} className="rounded-2xl border border-stone-200/70 bg-white/70 p-4"><div className="flex items-start justify-between gap-3"><div className="min-w-0"><p className="font-medium">{char?.name??"未知角色"} · {invite.kind==="follow-request"?"陪伴申请":"邀约"} · {invite.activity}</p><p className="mt-1 text-xs text-stone-500">{fmt(invite.proposedAt)} · {invite.kind==="follow-request"?(invite.durationMinutes??120)+" 分钟 · 跟随你的实际行程":invite.locationName??"地点待定"} · {invite.durationMinutes??60} 分钟</p>{invite.reason&&<p className="mt-1 text-xs leading-relaxed text-stone-600">理由：{invite.reason}</p>}{invite.responseReason&&<p className="mt-1 text-xs leading-relaxed text-stone-600">回应：{invite.responseReason}</p>}</div><span className="shrink-0 rounded-full bg-[#f0e3d5] px-2.5 py-1 text-[11px]">{(invite.status==="proposed"&&invite.proposedBy==="player"?"等待角色回应":({proposed:"待确认",confirmed:"已确认",declined:"已拒绝",cancelled:"已取消",completed:"已完成"} as Record<string,string>)[invite.status])}</span></div>{editing&&<div className="mt-4 grid gap-3 rounded-2xl bg-[#faf5ef] p-3"><label className="block text-xs">活动内容<input value={editInvitationDraft.activity} onChange={e=>setEditInvitationDraft(d=>({...d,activity:e.target.value}))} className="mt-1 w-full rounded-xl border border-stone-200 bg-white px-3 py-2 text-sm"/></label><label className="block text-xs">邀约理由<textarea value={editInvitationDraft.reason} onChange={e=>setEditInvitationDraft(d=>({...d,reason:e.target.value}))} rows={2} className="mt-1 w-full rounded-xl border border-stone-200 bg-white px-3 py-2 text-sm"/></label><label className="block text-xs">时间<input type="datetime-local" value={editInvitationDraft.proposedAt} onChange={e=>setEditInvitationDraft(d=>({...d,proposedAt:e.target.value}))} className="mt-1 w-full rounded-xl border border-stone-200 bg-white px-3 py-2 text-sm"/></label><label className="block text-xs">持续时长（分钟）<input type="number" min={15} max={1440} step={15} value={editInvitationDraft.durationMinutes} onChange={e=>setEditInvitationDraft(d=>({...d,durationMinutes:e.target.value}))} className="mt-1 w-full rounded-xl border border-stone-200 bg-white px-3 py-2 text-sm"/></label>{invite.kind!=="follow-request"&&<label className="block text-xs">地点<select value={editInvitationDraft.locationId} onChange={e=>setEditInvitationDraft(d=>({...d,locationId:e.target.value}))} className="mt-1 w-full rounded-xl border border-stone-200 bg-white px-3 py-2 text-sm">{visibleLocations.map(loc=><option key={loc.id} value={loc.id}>{loc.name}</option>)}</select></label>}<div className="flex gap-2"><button type="button" onClick={()=>saveInvitationEdit(invite.id)} className="flex-1 rounded-xl bg-[var(--life-accent)] px-3 py-2 text-xs text-white">保存并同步日程</button><button type="button" onClick={()=>setEditingInvitationId(null)} className="rounded-xl border border-stone-200 px-3 py-2 text-xs">取消编辑</button></div></div>}{!editing&&<div className="mt-3 flex flex-wrap gap-2">{invite.status==="proposed"&&invite.proposedBy!=="player"&&<><button onClick={()=>confirmInvitation(invite.id)} className="rounded-xl bg-[var(--life-accent)] px-3 py-2 text-xs text-white">{invite.kind==="follow-request"?"接受陪伴申请":"确认并同步日程"}</button><button onClick={()=>declineInvitation(invite.id)} className="rounded-xl border border-stone-200 px-3 py-2 text-xs">拒绝</button></>}{editable&&<button onClick={()=>beginEditInvitation(invite.id)} className="rounded-xl border border-stone-200 px-3 py-2 text-xs">编辑 / 重新安排</button>}{editable&&<button onClick={()=>cancelInvitation(invite.id)} className="rounded-xl border border-red-200 px-3 py-2 text-xs text-red-600">取消邀约</button>}{(invite.status==="declined"||invite.status==="cancelled")&&<button onClick={()=>reuseInvitation(invite.id)} className="rounded-xl border border-stone-200 px-3 py-2 text-xs">复制并重新发起</button>}</div>}</div>;})}</div>}
+          {state.invitations.length===0?<p className="rounded-2xl bg-white/60 p-4 text-sm text-stone-400">这里会保存待确认、已确认和已取消的邀约。</p>:<div className="space-y-3">{state.invitations.map(invite=>{const invitedNames=lifeInvitationCharacterIds(invite).map(cid=>characters.find(c=>c.id===cid)?.name).filter(Boolean);const char=characters.find(c=>c.id===invite.characterId);const editable=invite.status==="proposed"||invite.status==="confirmed";const editing=editingInvitationId===invite.id;return <div key={invite.id} className="rounded-2xl border border-stone-200/70 bg-white/70 p-4"><div className="flex items-start justify-between gap-3"><div className="min-w-0"><p className="font-medium">{invitedNames.length?invitedNames.join("、"):(char?.name??"未知角色")} · {invite.kind==="follow-request"?"陪伴申请":"邀约"} · {invite.activity}</p><p className="mt-1 text-xs text-stone-500">{fmt(invite.proposedAt)} · {invite.kind==="follow-request"?(invite.durationMinutes??120)+" 分钟 · 跟随你的实际行程":invite.locationName??"地点待定"} · {invite.durationMinutes??60} 分钟</p>{invite.reason&&<p className="mt-1 text-xs leading-relaxed text-stone-600">理由：{invite.reason}</p>}{invite.responseReason&&<p className="mt-1 text-xs leading-relaxed text-stone-600">回应：{invite.responseReason}</p>}</div><span className="shrink-0 rounded-full bg-[#f0e3d5] px-2.5 py-1 text-[11px]">{(invite.status==="proposed"&&invite.proposedBy==="player"?"等待角色回应":({proposed:"待确认",confirmed:"已确认",declined:"已拒绝",cancelled:"已取消",completed:"已完成"} as Record<string,string>)[invite.status])}</span></div>{editing&&<div className="mt-4 grid gap-3 rounded-2xl bg-[#faf5ef] p-3"><label className="block text-xs">活动内容<input value={editInvitationDraft.activity} onChange={e=>setEditInvitationDraft(d=>({...d,activity:e.target.value}))} className="mt-1 w-full rounded-xl border border-stone-200 bg-white px-3 py-2 text-sm"/></label><label className="block text-xs">邀约理由<textarea value={editInvitationDraft.reason} onChange={e=>setEditInvitationDraft(d=>({...d,reason:e.target.value}))} rows={2} className="mt-1 w-full rounded-xl border border-stone-200 bg-white px-3 py-2 text-sm"/></label><label className="block text-xs">时间<input type="datetime-local" value={editInvitationDraft.proposedAt} onChange={e=>setEditInvitationDraft(d=>({...d,proposedAt:e.target.value}))} className="mt-1 w-full rounded-xl border border-stone-200 bg-white px-3 py-2 text-sm"/></label><label className="block text-xs">持续时长（分钟）<input type="number" min={15} max={1440} step={15} value={editInvitationDraft.durationMinutes} onChange={e=>setEditInvitationDraft(d=>({...d,durationMinutes:e.target.value}))} className="mt-1 w-full rounded-xl border border-stone-200 bg-white px-3 py-2 text-sm"/></label>{invite.kind!=="follow-request"&&<label className="block text-xs">地点<select value={editInvitationDraft.locationId} onChange={e=>setEditInvitationDraft(d=>({...d,locationId:e.target.value}))} className="mt-1 w-full rounded-xl border border-stone-200 bg-white px-3 py-2 text-sm">{visibleLocations.map(loc=><option key={loc.id} value={loc.id}>{loc.name}</option>)}</select></label>}<div className="flex gap-2"><button type="button" onClick={()=>saveInvitationEdit(invite.id)} className="flex-1 rounded-xl bg-[var(--life-accent)] px-3 py-2 text-xs text-white">保存并同步日程</button><button type="button" onClick={()=>setEditingInvitationId(null)} className="rounded-xl border border-stone-200 px-3 py-2 text-xs">取消编辑</button></div></div>}{!editing&&<div className="mt-3 flex flex-wrap gap-2">{invite.status==="proposed"&&invite.proposedBy!=="player"&&<><button onClick={()=>confirmInvitation(invite.id)} className="rounded-xl bg-[var(--life-accent)] px-3 py-2 text-xs text-white">{invite.kind==="follow-request"?"接受陪伴申请":"确认并同步日程"}</button><button onClick={()=>declineInvitation(invite.id)} className="rounded-xl border border-stone-200 px-3 py-2 text-xs">拒绝</button></>}{editable&&<button onClick={()=>beginEditInvitation(invite.id)} className="rounded-xl border border-stone-200 px-3 py-2 text-xs">编辑 / 重新安排</button>}{editable&&<button onClick={()=>cancelInvitation(invite.id)} className="rounded-xl border border-red-200 px-3 py-2 text-xs text-red-600">取消邀约</button>}{(invite.status==="declined"||invite.status==="cancelled")&&<button onClick={()=>reuseInvitation(invite.id)} className="rounded-xl border border-stone-200 px-3 py-2 text-xs">复制并重新发起</button>}</div>}</div>;})}</div>}
         </section>
       </div>}
 

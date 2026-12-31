@@ -333,7 +333,18 @@ export type LifeInvitation = {
   responseReason?: string;
   kind?: "appointment" | "follow-request";
   durationMinutes?: number;
+  /** 单个被邀请角色（旧字段，保留用于兼容旧数据）。 */
   characterId: string;
+  /**
+   * 本次邀请的全部角色（多选）。为空时回退到 characterId。
+   * 共同经历的参与者名单来自这里，因此多人邀约才能产生多人共同经历。
+   */
+  characterIds?: string[];
+  /**
+   * 同一次多人邀约的批次标识。同批的邀约共享一个批次，
+   * 等所有角色都确认后只生成一次多人共同经历，避免重复。
+   */
+  batchId?: string;
   playerId: string;
   proposedAt: string;
   locationId?: string;
@@ -346,6 +357,13 @@ export type LifeInvitation = {
   updatedAt: string;
   eventId?: string;
 };
+
+/** 取某次邀约的全部被邀请角色（兼容旧的单角色数据）。 */
+export function lifeInvitationCharacterIds(invitation: LifeInvitation): string[] {
+  const list = Array.isArray(invitation.characterIds) ? invitation.characterIds : [];
+  const merged = [...new Set([...list, invitation.characterId].filter(Boolean))];
+  return merged;
+}
 
 export type LifeTimelineCategory = "location" | "scene" | "action" | "dialogue" | "schedule" | "tool" | "social" | "diary" | "chat" | "system";
 

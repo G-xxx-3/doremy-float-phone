@@ -88,6 +88,7 @@ on:
       - "scripts/test-life-*.mjs"
       - "scripts/test-life-multi-select-responders.mjs"
       - "scripts/test-life-schedule-deletion.mjs"
+      - "scripts/test-life-multi-invitation.mjs"
       - "scripts/test-group-repeat-dedupe.mjs"
       - "scripts/test-image-generation-resilience.mjs"
       - "scripts/test-llm-proxy.mjs"
@@ -144,6 +145,8 @@ jobs:
         run: npm run test:life-multi-select
       - name: Life schedule deletion tests
         run: npm run test:life-schedule-deletion
+      - name: Life multi-character invitation tests
+        run: npm run test:life-multi-invitation
       - name: Life schedule regression tests (UTC)
         run: TZ=UTC npm run test:life
       - name: Life schedule regression tests (daylight-saving timezone)
