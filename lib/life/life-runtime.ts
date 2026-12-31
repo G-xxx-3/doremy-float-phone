@@ -884,6 +884,60 @@ function planSpontaneousDeviation(input: {
   };
 }
 
+/**
+ * 角色移动后同步它在各场景里的在场状态。
+ *
+ * 这是「角色自然离开 / 中途抵达加入」的单一驱动点：
+ * - 角色当前实际地点与某个 active/paused 场景的地点不同，但该场景参与者里
+ *   仍有它 → 视为「因有事离开」，从参与者中移除并标记 activity 为「离开」。
+ * - 角色当前实际地点与某个 active/paused 场景的地点相同，但参与者里没有它
+ *   → 视为「中途抵达加入」，追加为在场参与者，awareness 对玩家设为 aware。
+ *
+ * 只处理「地点真实改变」导致的关系变化；scene 的参与者里活动为「离开」的角色
+ * 是历史快照（用于还原），不做第二次清理。
+ */
+function syncScenePresenceForActorMovement(
+  scenes: LifeSceneState[],
+  actorStates: LifeActorState[],
+  ownerType: LifeOwnerType,
+  ownerId: string,
+  realNow: Date,
+): LifeSceneState[] {
+  if (ownerType !== "character") return scenes;
+  const actor = actorStates.find(item => item.ownerType === ownerType && item.ownerId === ownerId);
+  if (!actor?.actualLocationId) return scenes;
+
+  let next = scenes;
+  const nowIso = realNow.toISOString();
+
+  for (const scene of next) {
+    if (scene.status !== "active" && scene.status !== "paused") continue;
+    const isParticipant = scene.participants.some(p => p.ownerType === "character" && p.ownerId === ownerId);
+    const isPresent = scene.participants.some(p => p.ownerType === "character" && p.ownerId === ownerId && p.activity !== "离开");
+    const sameLocation = scene.locationId === actor.actualLocationId;
+
+    if (isPresent && !sameLocation) {
+      // 角色去了别处：从场景中离开，保留一条「离开」的活动快照供还原。
+      next = next.map(item => item.id === scene.id ? {
+        ...item,
+        participants: item.participants.map(p => (p.ownerType === "character" && p.ownerId === ownerId) ? { ...p, activity: "离开", awarenessByActorId: { ...p.awarenessByActorId, ["player"]: "aware" as const } } : p),
+        updatedAt: nowIso,
+      } : item);
+    } else if (!isParticipant && sameLocation) {
+      // 角色来到了这个场景所在的地点：自然加入。
+      next = next.map(item => item.id === scene.id ? {
+        ...item,
+        participants: [
+          ...item.participants,
+          { ownerType: "character", ownerId, activity: actor.activity || "正在这里活动", awarenessByActorId: { ["player"]: "aware" } },
+        ],
+        updatedAt: nowIso,
+      } : item);
+    }
+  }
+  return next;
+}
+
 export function settleActorTimelineToNow(
   state: VirtualLifeState,
   ownerType: LifeOwnerType,
@@ -1175,6 +1229,11 @@ export function settleActorTimelineToNow(
       },
     ];
   }
+  // 角色按日程/临时起意移动后，同步它在各场景里的在场状态：
+  // 离开当前所在场景 → 从该场景的参与者中移除（并标记 activity 为「离开」）；
+  // 进入某个场景所在的地点 → 若该角色尚未在场，则自然加入。
+  // 这一步让「角色因有事自然离开」与「中途抵达加入」都由同一处驱动，衔接自然。
+  scenes = syncScenePresenceForActorMovement(scenes, finalActorStates, ownerType, ownerId, realNow);
   if (events === state.events && memories === state.memories && invitations === state.invitations && scenes === state.scenes && finalActorStates === state.actorStates && timeline === state.timeline) return state;
   return { ...state, events, memories, invitations, scenes, actorStates: finalActorStates, timeline, updatedAt: nowIso };
 }

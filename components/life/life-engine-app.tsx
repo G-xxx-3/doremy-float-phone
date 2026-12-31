@@ -1065,9 +1065,13 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
                     sceneId: sharedScene?.id,
                   });
                   if (sharedScene) {
+                    // 与数据层同步逻辑一致：标记「离开」而非直接删除，
+                    // 保留 awareness 快照，便于之后角色回到现场时自然衔接。
                     next = upsertLifeScene(next, {
                       ...sharedScene,
-                      participants: sharedScene.participants.filter(participant => !(participant.ownerType === "character" && participant.ownerId === owner.ownerId)),
+                      participants: sharedScene.participants.map(participant => (participant.ownerType === "character" && participant.ownerId === owner.ownerId)
+                        ? { ...participant, activity: "离开", awarenessByActorId: { ...participant.awarenessByActorId, [PLAYER_ID]: "aware" as const } }
+                        : participant),
                       updatedAt: new Date().toISOString(),
                     });
                   }
@@ -2803,6 +2807,8 @@ export function LifeEngineApp({ onClose, initialCharacterId }: { onClose?: () =>
         "【角色主动性】角色不只是在回应玩家：他们可以主动发起话题、和另一名角色聊天、评论别人刚说的话、或继续自己手上的事。角色之间聊自己的事情是自然的，不必每句都对着玩家说。",
         "【避免复读】不同角色之间不要说出完全相同的句子，即使在回应同一个话题，也要各自用自己的语气和说法；想接别人的话时用你自己的话重新说一遍。",
         "动作与场景必须连续：沿用当前人物所在位置、姿势、手中物品和已经发生的动作；动作发生变化时给出自然衔接，不要每轮重置站位、凭空新增道具或让角色瞬移。",
+        "角色离开场景时要有自然动机：因为接下来有日程、要回家、有事要办、身体不适、或需要独处等，先说一句告别或说明再离开，不要毫无征兆地凭空消失；离开后也不要再以在场者的口吻继续发言。",
+        "角色中途加入场景时要自然：因为本来就在附近、恰好路过、被邀请、或来找某人等，先有一句自然的进场衔接（打招呼、说明来意），不要突然冒出来。",
         "线下生活现场允许自然的动作、神态和环境细节，但必须服务于当前互动；保持人物位置、动作、道具和事件连续，不要写成脱离现场的长篇小说。",
         settings.keepDialogueConcise ? "保持实时互动：对白自然简洁，必要时附带少量可观察动作。" : "允许适度展开，但仍保持实时互动感。",
         forceReaction
